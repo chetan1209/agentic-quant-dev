@@ -1,0 +1,33 @@
+# Consolidated dependencies for the unified pipeline.
+# Each component still has its own requirements file inside its subdir;
+# this file is the superset, sufficient to run all stages.
+
+# ── Core data stack (used by every stage) ─────────────────────────────────────
+pandas>=2.0
+numpy
+pyarrow
+fastparquet
+python-dotenv>=1.0.0
+
+# ── Strategy / backtest stage ────────────────────────────────────────────────
+google-genai>=1.0.0          # optional LLM advisor for strategy-agent
+
+# ── Research stage (LLM agents) ──────────────────────────────────────────────
+langchain
+langchain-core
+langchain-anthropic
+langchain-google-genai
+langchain-openai
+google-generativeai
+openai
+anthropic
+scikit-learn
+
+# ── Ingestion stage ──────────────────────────────────────────────────────────
+requests                      # for Finnhub sentiment / ticker fetch
+
+# ── Execution stage (IBKR live orders) ───────────────────────────────────────
+ib-insync>=0.9.86
+
+# ── Dev / test ───────────────────────────────────────────────────────────────
+pytest>=8.0.0
