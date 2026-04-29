@@ -97,6 +97,27 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Order quantity per emitted execution order (default: 10).",
     )
     p.add_argument(
+        "--walk-forward",
+        action="store_true",
+        help=(
+            "Forwarded to strategy/main.py: run anchored walk-forward grid search "
+            "alongside the in-sample fit. Writes walk_forward_report.json into "
+            "the run directory."
+        ),
+    )
+    p.add_argument(
+        "--train-window-days",
+        type=int,
+        default=180,
+        help="Walk-forward training window in calendar days (default: 180).",
+    )
+    p.add_argument(
+        "--test-window-days",
+        type=int,
+        default=60,
+        help="Walk-forward test window in calendar days (default: 60).",
+    )
+    p.add_argument(
         "--execute-mode",
         choices=["dry-run", "paper", "live"],
         default="dry-run",
@@ -219,23 +240,48 @@ def stage_strategy_backtest(
     signal_path = STRATEGY_DIR / "examples" / "signal_package.json"
     constraints_path = STRATEGY_DIR / "examples" / "constraints.json"
 
-    run_subprocess(
-        [
-            sys.executable,
-            "main.py",
-            "--signal", str(signal_path.resolve()),
-            "--dataset", str(dataset_config_path.resolve()),
-            "--constraints", str(constraints_path.resolve()),
-            "--output-dir", str(run_dir.resolve()),
-            "--verbose",
-        ],
-        cwd=STRATEGY_DIR,
-    )
+    cmd = [
+        sys.executable,
+        "main.py",
+        "--signal", str(signal_path.resolve()),
+        "--dataset", str(dataset_config_path.resolve()),
+        "--constraints", str(constraints_path.resolve()),
+        "--output-dir", str(run_dir.resolve()),
+        "--verbose",
+    ]
+    if args.walk_forward:
+        cmd += [
+            "--walk-forward",
+            "--train-window-days", str(args.train_window_days),
+            "--test-window-days", str(args.test_window_days),
+        ]
+    run_subprocess(cmd, cwd=STRATEGY_DIR)
 
     report_path = run_dir / "backtest_report.json"
     if not report_path.exists():
         raise RuntimeError(f"Strategy backtest produced no report at {report_path}")
     return report_path
+
+
+def _build_offline_sizer():
+    """Build a PositionSizer from env config without contacting IBKR.
+
+    Returns ``(sizer, portfolio)`` or ``(None, None)`` if the execution package
+    isn't importable (e.g. fresh checkout without ``pip install -e execution/``).
+    """
+    try:
+        sys.path.insert(0, str((EXECUTION_DIR / "src").resolve()))
+        from ibkr_trading_agent.config import Settings  # type: ignore
+        from ibkr_trading_agent.portfolio.portfolio_service import PortfolioService  # type: ignore
+        from ibkr_trading_agent.portfolio.position_sizing import PositionSizer  # type: ignore
+    except Exception as exc:
+        log.warning("Sizer/portfolio unavailable (%s); falling back to --default-quantity.", exc)
+        return None, None
+
+    settings = Settings.from_env()
+    portfolio = PortfolioService(broker=None, starting_cash=settings.portfolio_starting_cash)
+    sizer = PositionSizer(settings.sizing, portfolio=portfolio)
+    return sizer, portfolio
 
 
 def stage_execution(
@@ -246,8 +292,9 @@ def stage_execution(
     log.info("STAGE 4: execution (mode=%s)", args.execute_mode)
     log.info("─" * 60)
 
+    sizer, portfolio = _build_offline_sizer()
     orders = backtest_report_to_orders(
-        report_path, default_quantity=args.default_quantity
+        report_path, default_quantity=args.default_quantity, sizer=sizer
     )
     if not orders:
         log.warning("No orders emitted — backtest had no closed trades.")
@@ -258,10 +305,16 @@ def stage_execution(
         log.info("  %s %d %s @ ref=%.2f  — %s",
                  o.side, o.quantity, o.symbol, o.reference_price, o.rationale)
 
-    # Persist orders for auditability
     orders_path = run_dir / "orders.json"
     orders_path.write_text(json.dumps([o.to_dict() for o in orders], indent=2))
     log.info("Orders written to %s", orders_path.relative_to(PROJECT_ROOT))
+
+    if portfolio is not None:
+        for o in orders:
+            portfolio.apply_fill(o.symbol, o.side, o.quantity, o.reference_price)
+        snapshot_path = run_dir / "portfolio_snapshot.json"
+        portfolio.save_snapshot(snapshot_path)
+        log.info("Portfolio snapshot written to %s", snapshot_path.relative_to(PROJECT_ROOT))
 
     if args.execute_mode == "dry-run":
         log.info("[DRY-RUN] Not contacting IBKR.")

@@ -93,7 +93,7 @@ python -m pipeline.run_pipeline \
 Each stage's original README is preserved:
 
 - [ingestion/README.md](ingestion/README.md) — IEX pcap download + Vagrant VM setup
-- [research/CLAUDE.md](research/CLAUDE.md) — 3-agent design and DCE/DRE engines
+- [research/README.md](research/README.md) — 3-agent LLM ideation pipeline (see [CLAUDE.md](research/CLAUDE.md) for internals)
 - [strategy/README.md](strategy/README.md) — threshold-momentum template, parameter grid, LLM advisor
 - [execution/README.md](execution/README.md) — IBKR client, risk manager, CLI
 

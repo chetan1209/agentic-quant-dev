@@ -34,16 +34,23 @@ class OrderIntent:
     quantity: int
     reference_price: float
     rationale: str = ""
+    stop_loss_pct: Optional[float] = None
+    take_profit_pct: Optional[float] = None
 
     def to_cli_args(self) -> List[str]:
         """Args for `python -m ibkr_trading_agent.cli`."""
-        return [
+        args = [
             self.side.lower(),
             self.symbol,
             str(self.quantity),
             "--order-type", "market",
             "--reference-price", f"{self.reference_price:.4f}",
         ]
+        if self.stop_loss_pct is not None:
+            args += ["--stop-loss-pct", f"{self.stop_loss_pct:.4f}"]
+        if self.take_profit_pct is not None:
+            args += ["--take-profit-pct", f"{self.take_profit_pct:.4f}"]
+        return args
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -52,6 +59,8 @@ class OrderIntent:
             "quantity": self.quantity,
             "reference_price": self.reference_price,
             "rationale": self.rationale,
+            "stop_loss_pct": self.stop_loss_pct,
+            "take_profit_pct": self.take_profit_pct,
         }
 
 
@@ -59,6 +68,7 @@ def backtest_report_to_orders(
     report_path: Path,
     default_quantity: int = 10,
     max_orders: int = 5,
+    sizer: Optional[Any] = None,
 ) -> List[OrderIntent]:
     """
     Read a strategy/backtest_report.json and emit one paper order per symbol
@@ -67,6 +77,11 @@ def backtest_report_to_orders(
     Convention: the strategy is currently long-only (template_name =
     'threshold_momentum'), so every emitted order is BUY. The reference_price
     is the most recent trade's entry_price.
+
+    If a ``sizer`` (``PositionSizer``) is supplied, it overrides
+    ``default_quantity`` per order. This is how the unified pipeline replaces
+    the old hard-coded ``--default-quantity 10`` behaviour with vol-targeted
+    or notional-based sizing.
     """
     if not report_path.exists():
         raise FileNotFoundError(f"Backtest report not found: {report_path}")
@@ -78,7 +93,6 @@ def backtest_report_to_orders(
     if not trade_log:
         return []
 
-    # Group trades by symbol, take the most recent (last in chronological list)
     most_recent: Dict[str, Dict[str, Any]] = {}
     for trade in trade_log:
         sym = trade.get("symbol")
@@ -89,14 +103,27 @@ def backtest_report_to_orders(
             most_recent[sym] = trade
 
     orders: List[OrderIntent] = []
-    template_name = report.get("strategy_spec", {}).get("template_name", "unknown")
-    sharpe = report.get("strategy_spec", {}).get("sharpe_ratio", float("nan"))
+    spec = report.get("strategy_spec", {})
+    template_name = spec.get("template_name", "unknown")
+    sharpe = spec.get("sharpe_ratio", float("nan"))
+    spec_params = spec.get("params", {}) or {}
+    stop_loss_pct = spec_params.get("stop_loss")
+    take_profit_pct = spec_params.get("take_profit")
 
     for sym, trade in list(most_recent.items())[:max_orders]:
         side = "BUY" if trade.get("direction", "long") == "long" else "SELL"
         ref_price = float(trade.get("entry_price", 0.0))
         if ref_price <= 0:
             continue
+
+        if sizer is not None:
+            try:
+                qty = sizer.size(symbol=sym, side=side, reference_price=ref_price)
+            except Exception:
+                qty = default_quantity
+        else:
+            qty = default_quantity
+
         rationale = (
             f"Latest signal from template={template_name} "
             f"(backtest Sharpe={sharpe:.3f}, last trade {trade.get('entry_date')}→"
@@ -106,9 +133,11 @@ def backtest_report_to_orders(
             OrderIntent(
                 symbol=sym,
                 side=side,
-                quantity=default_quantity,
+                quantity=qty,
                 reference_price=ref_price,
                 rationale=rationale,
+                stop_loss_pct=stop_loss_pct,
+                take_profit_pct=take_profit_pct,
             )
         )
 

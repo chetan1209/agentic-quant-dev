@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import itertools
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -201,3 +202,195 @@ def rank_strategies(
         r["rank"] = i + 1
 
     return ranked
+
+
+# ---------------------------------------------------------------------------
+# Walk-forward evaluation (out-of-sample)
+# ---------------------------------------------------------------------------
+
+def walk_forward_evaluate(
+    df: pd.DataFrame,
+    template: BaseTemplate,
+    signal_package: SignalPackage,
+    constraints: Constraints,
+    dataset_config: Any,
+    train_window_days: int = 180,
+    test_window_days: int = 60,
+    step_days: Optional[int] = None,
+    ranking_fn: Optional[Callable[[Dict[str, Any]], float]] = None,
+) -> Dict[str, Any]:
+    """Anchored walk-forward grid search.
+
+    For each window:
+      1. Grid-search on ``train`` (the most recent ``train_window_days`` days
+         ending at ``cursor``).
+      2. Pick the best parameter set via ``ranking_fn`` (defaults to Sharpe).
+      3. Backtest those frozen parameters on the next ``test_window_days`` days.
+
+    Returns a dict with per-window results plus an aggregate report covering
+    the concatenated test segments — this is the genuine out-of-sample
+    performance to compare against the in-sample Sharpe.
+
+    Parameters
+    ----------
+    train_window_days, test_window_days
+        Window sizes in calendar days (mapped onto whatever bars the dataset
+        contains).
+    step_days
+        How far to advance the cursor between windows. Defaults to
+        ``test_window_days`` (no overlap between test segments).
+    ranking_fn
+        Same signature as in ``rank_strategies``. Default is descending Sharpe.
+    """
+    date_col = dataset_config.date_column
+    if date_col not in df.columns:
+        raise ValueError(f"walk-forward requires a '{date_col}' column on the dataset.")
+
+    df = df.copy()
+    df[date_col] = pd.to_datetime(df[date_col])
+    df = df.sort_values(date_col).reset_index(drop=True)
+
+    start = df[date_col].min()
+    end = df[date_col].max()
+    train_delta = timedelta(days=train_window_days)
+    test_delta = timedelta(days=test_window_days)
+    step = timedelta(days=step_days if step_days is not None else test_window_days)
+
+    if start + train_delta + test_delta > end:
+        raise ValueError(
+            f"Dataset spans {(end - start).days} days, not enough for "
+            f"train={train_window_days} + test={test_window_days}."
+        )
+
+    key_fn = ranking_fn if ranking_fn is not None else (
+        lambda r: r["metrics"]["sharpe_ratio"]
+    )
+
+    grid = generate_param_grid(signal_package, constraints)
+    logger.info("Walk-forward grid size: %d", len(grid))
+
+    windows: List[Dict[str, Any]] = []
+    cursor = start + train_delta
+
+    while cursor + test_delta <= end:
+        train_start = cursor - train_delta
+        train_mask = (df[date_col] >= train_start) & (df[date_col] < cursor)
+        test_mask = (df[date_col] >= cursor) & (df[date_col] < cursor + test_delta)
+        train_df = df.loc[train_mask].copy()
+        test_df = df.loc[test_mask].copy()
+
+        if train_df.empty or test_df.empty:
+            cursor += step
+            continue
+
+        in_sample = evaluate_all(train_df, template, grid, constraints, dataset_config)
+        if not in_sample:
+            logger.warning(
+                "Walk-forward window train=%s..%s produced no in-sample results; skipping.",
+                train_start.date(), cursor.date(),
+            )
+            cursor += step
+            continue
+
+        in_sample_sorted = sorted(in_sample, key=key_fn, reverse=True)
+        best_in_sample = in_sample_sorted[0]
+        chosen_params = best_in_sample["params"]
+
+        oos_raw = run_backtest(test_df, template, chosen_params, constraints, dataset_config)
+        oos_metrics = compute_metrics(
+            equity_curve=oos_raw["equity_curve"],
+            trade_log=oos_raw["trade_log"],
+            initial_capital=constraints.initial_capital,
+        )
+
+        windows.append({
+            "train_start": str(train_start.date()),
+            "train_end": str(cursor.date()),
+            "test_start": str(cursor.date()),
+            "test_end": str((cursor + test_delta).date()),
+            "chosen_params": chosen_params,
+            "in_sample_sharpe": best_in_sample["metrics"]["sharpe_ratio"],
+            "oos_sharpe": oos_metrics["sharpe_ratio"],
+            "oos_total_return_pct": oos_metrics["total_return_pct"],
+            "oos_max_drawdown_pct": oos_metrics["max_drawdown_pct"],
+            "oos_total_trades": oos_metrics["total_trades"],
+            "oos_trade_log": oos_raw["trade_log"],
+            "oos_equity_curve": oos_raw["equity_curve"],
+        })
+
+        logger.info(
+            "Walk-forward [%s -> %s]: IS Sharpe=%.3f, OOS Sharpe=%.3f, OOS return=%.2f%%",
+            cursor.date(),
+            (cursor + test_delta).date(),
+            best_in_sample["metrics"]["sharpe_ratio"],
+            oos_metrics["sharpe_ratio"],
+            oos_metrics["total_return_pct"],
+        )
+
+        cursor += step
+
+    if not windows:
+        raise ValueError(
+            "Walk-forward produced zero windows. Check window sizes vs dataset span."
+        )
+
+    aggregate = _aggregate_walk_forward(windows, constraints.initial_capital)
+    return {
+        "windows": windows,
+        "aggregate": aggregate,
+        "config": {
+            "train_window_days": train_window_days,
+            "test_window_days": test_window_days,
+            "step_days": step.days,
+            "n_windows": len(windows),
+        },
+    }
+
+
+def _aggregate_walk_forward(
+    windows: List[Dict[str, Any]],
+    initial_capital: float,
+) -> Dict[str, Any]:
+    """Stitch all per-window OOS trade logs into one summary."""
+    combined_trades: List[Dict[str, Any]] = []
+    for w in windows:
+        combined_trades.extend(w["oos_trade_log"])
+    combined_trades.sort(key=lambda t: t.get("exit_date", ""))
+
+    capital = initial_capital
+    equity: Dict[str, float] = {}
+    for trade in combined_trades:
+        capital *= 1 + (trade.get("pnl_pct", 0.0) / 100.0)
+        equity[trade["exit_date"]] = round(capital, 2)
+
+    if combined_trades:
+        oos_metrics = compute_metrics(
+            equity_curve=equity,
+            trade_log=combined_trades,
+            initial_capital=initial_capital,
+        )
+    else:
+        oos_metrics = {
+            "sharpe_ratio": 0.0,
+            "total_return_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "total_trades": 0,
+        }
+
+    is_sharpes = [w["in_sample_sharpe"] for w in windows]
+    oos_sharpes = [w["oos_sharpe"] for w in windows]
+
+    return {
+        "n_windows": len(windows),
+        "mean_in_sample_sharpe": float(np.mean(is_sharpes)) if is_sharpes else 0.0,
+        "mean_oos_sharpe": float(np.mean(oos_sharpes)) if oos_sharpes else 0.0,
+        "stitched_oos_sharpe": oos_metrics.get("sharpe_ratio", 0.0),
+        "stitched_oos_total_return_pct": oos_metrics.get("total_return_pct", 0.0),
+        "stitched_oos_max_drawdown_pct": oos_metrics.get("max_drawdown_pct", 0.0),
+        "stitched_oos_total_trades": oos_metrics.get("total_trades", 0),
+        "overfit_gap": (
+            float(np.mean(is_sharpes) - np.mean(oos_sharpes))
+            if is_sharpes and oos_sharpes
+            else 0.0
+        ),
+    }

@@ -139,6 +139,36 @@ Examples:
             "Overrides GEMINI_MODEL; default is env GEMINI_MODEL or gemini-2.0-flash."
         ),
     )
+    parser.add_argument(
+        "--walk-forward",
+        action="store_true",
+        help=(
+            "After in-sample selection, also run an anchored walk-forward grid "
+            "search to estimate true out-of-sample Sharpe. Writes "
+            "walk_forward_report.json next to the other outputs."
+        ),
+    )
+    parser.add_argument(
+        "--train-window-days",
+        type=int,
+        default=180,
+        help="Walk-forward training-window length in calendar days (default: 180).",
+    )
+    parser.add_argument(
+        "--test-window-days",
+        type=int,
+        default=60,
+        help="Walk-forward test-window length in calendar days (default: 60).",
+    )
+    parser.add_argument(
+        "--step-days",
+        type=int,
+        default=None,
+        help=(
+            "Calendar days to advance the cursor between walk-forward windows. "
+            "Defaults to --test-window-days (no overlap between OOS segments)."
+        ),
+    )
 
     return parser.parse_args(argv)
 
@@ -213,6 +243,10 @@ def main(argv=None) -> int:
         asset_class=args.asset_class,
         require_llm=args.require_llm,
         gemini_model=args.gemini_model,
+        walk_forward=args.walk_forward,
+        train_window_days=args.train_window_days,
+        test_window_days=args.test_window_days,
+        step_days=args.step_days,
     )
 
     try:

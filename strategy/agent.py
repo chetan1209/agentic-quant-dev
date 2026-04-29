@@ -5,7 +5,9 @@ import datetime
 import logging
 import os
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+import json
 
 from models import (
     Constraints,
@@ -17,7 +19,12 @@ from models import (
 )
 from data_loader import load_dataset
 from templates import get_template
-from evaluator import generate_param_grid, evaluate_all, rank_strategies
+from evaluator import (
+    generate_param_grid,
+    evaluate_all,
+    rank_strategies,
+    walk_forward_evaluate,
+)
 from llm_advisor import LLMAdvisor
 
 logger = logging.getLogger(__name__)
@@ -79,6 +86,10 @@ class StrategyBuilderAgent:
         asset_class: str = "equities",
         require_llm: bool = False,
         gemini_model: Optional[str] = None,
+        walk_forward: bool = False,
+        train_window_days: int = 180,
+        test_window_days: int = 60,
+        step_days: Optional[int] = None,
     ) -> None:
         self.template_name = template_name
         self.mandate = mandate
@@ -87,6 +98,10 @@ class StrategyBuilderAgent:
         self.asset_class = asset_class
         self._require_llm = require_llm
         self._advisor = LLMAdvisor(model=gemini_model)
+        self.walk_forward = walk_forward
+        self.train_window_days = train_window_days
+        self.test_window_days = test_window_days
+        self.step_days = step_days
         if verbose:
             logging.basicConfig(
                 level=logging.DEBUG,
@@ -248,6 +263,32 @@ class StrategyBuilderAgent:
 
         best = ranked[0]
 
+        # Step 6.5 — Walk-forward (out-of-sample) evaluation, if requested.
+        # The in-sample best is still the headline result; walk-forward gives an
+        # independent OOS Sharpe so the overfit gap is visible.
+        wf_report = None
+        if self.walk_forward:
+            logger.info(
+                "Walk-forward enabled: train=%d days, test=%d days, step=%s days",
+                self.train_window_days,
+                self.test_window_days,
+                self.step_days if self.step_days is not None else self.test_window_days,
+            )
+            try:
+                wf_report = walk_forward_evaluate(
+                    df=df,
+                    template=template,
+                    signal_package=signal_package,
+                    constraints=constraints,
+                    dataset_config=dataset_config,
+                    train_window_days=self.train_window_days,
+                    test_window_days=self.test_window_days,
+                    step_days=self.step_days,
+                    ranking_fn=ranking_fn,
+                )
+            except ValueError as exc:
+                logger.warning("Walk-forward skipped: %s", exc)
+
         # Step 7 — Package outputs
         logger.info("[6/6] Packaging outputs …")
         spec = StrategySpec(
@@ -277,8 +318,15 @@ class StrategyBuilderAgent:
         # Optionally save
         if output_dir:
             self._save_outputs(spec, report, summary, output_dir)
+            if wf_report is not None:
+                wf_path = Path(output_dir) / "walk_forward_report.json"
+                with wf_path.open("w") as fh:
+                    json.dump(wf_report, fh, indent=2, default=str)
+                logger.info("  -> walk_forward_report.json")
 
         self._print_summary(summary)
+        if wf_report is not None:
+            self._print_walk_forward_summary(wf_report)
 
         return spec, report, summary
 
@@ -342,6 +390,26 @@ class StrategyBuilderAgent:
         logger.info("  → strategy_spec.json")
         logger.info("  → backtest_report.json")
         logger.info("  → summary.json")
+
+    @staticmethod
+    def _print_walk_forward_summary(wf: Dict[str, Any]) -> None:
+        agg = wf["aggregate"]
+        cfg = wf["config"]
+        print("\n" + "=" * 60)
+        print("  WALK-FORWARD (OUT-OF-SAMPLE) RESULTS")
+        print("=" * 60)
+        print(f"  Windows                 : {cfg['n_windows']}")
+        print(f"  Train / test / step (d) : {cfg['train_window_days']} / "
+              f"{cfg['test_window_days']} / {cfg['step_days']}")
+        print("-" * 60)
+        print(f"  Mean in-sample Sharpe   : {agg['mean_in_sample_sharpe']:.4f}")
+        print(f"  Mean OOS Sharpe         : {agg['mean_oos_sharpe']:.4f}")
+        print(f"  Stitched OOS Sharpe     : {agg['stitched_oos_sharpe']:.4f}")
+        print(f"  Stitched OOS return     : {agg['stitched_oos_total_return_pct']:.2f} %")
+        print(f"  Stitched OOS drawdown   : {agg['stitched_oos_max_drawdown_pct']:.2f} %")
+        print(f"  Stitched OOS trades     : {agg['stitched_oos_total_trades']}")
+        print(f"  Overfit gap (IS - OOS)  : {agg['overfit_gap']:.4f}")
+        print("=" * 60 + "\n")
 
     @staticmethod
     def _print_summary(s: BacktestSummary) -> None:
