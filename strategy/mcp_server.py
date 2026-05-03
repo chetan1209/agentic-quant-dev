@@ -17,6 +17,8 @@ Tools exposed:
     run_walk_forward      -- walk-forward validation, returns OOS Sharpe + overfit gap
     get_recommendation    -- reads latest outputs, returns risk verdict
     get_overfitting_gap   -- quick check: IS Sharpe vs OOS Sharpe from last WF run
+    analyze_strategy      -- deep structured analysis for LLM reasoning (param stability,
+                             regime detection, seasonality, signal health, pattern detection)
 """
 
 from __future__ import annotations
@@ -452,6 +454,376 @@ def get_overfitting_gap(output_dir: str = "") -> dict:
             "LIKELY_OVERFIT" if gap is not None else
             "UNKNOWN"
         ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: analyze_strategy
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def analyze_strategy(output_dir: str = "") -> dict:
+    """
+    Deep structured analysis of the strategy for LLM reasoning.
+
+    Pulls together walk_forward_report.json, backtest_report.json, and
+    summary.json to produce a rich, compact payload that an LLM can reason
+    over directly — without hardcoded verdicts or thresholds.
+
+    Computes:
+      - Per-window IS vs OOS breakdown with market regime hints
+      - Parameter stability across windows (do the same params keep winning?)
+      - Seasonality analysis (which quarters/months perform best?)
+      - Signal health (trade frequency, avg PnL, win rate per period)
+      - Pattern detection (consecutive failures, improving/declining trend)
+      - Symbol-level breakdown (which symbols drove returns?)
+      - Key questions the LLM should reason over
+
+    Requires run_backtest and run_walk_forward to have been called first.
+
+    Args:
+        output_dir: Directory where strategy outputs were written.
+    """
+    import statistics
+    from collections import defaultdict, Counter
+
+    out_dir      = Path(output_dir or _DEFAULT_OUTPUT_DIR)
+    summary_path = out_dir / "summary.json"
+    wf_path      = out_dir / "walk_forward_report.json"
+    report_path  = out_dir / "backtest_report.json"
+
+    log.info("=" * 60)
+    log.info("TOOL: analyze_strategy called")
+    log.info("=" * 60)
+
+    # Validate required files exist
+    missing = [p for p in [summary_path, wf_path, report_path] if not p.exists()]
+    if missing:
+        return {
+            "status": "error",
+            "message": f"Missing required files: {[p.name for p in missing]}. "
+                       "Run run_backtest and run_walk_forward first.",
+        }
+
+    summary = json.loads(summary_path.read_text())
+    wf      = json.loads(wf_path.read_text())
+    report  = json.loads(report_path.read_text())
+
+    windows    = wf["windows"]
+    trade_log  = report["trade_log"]
+    agg        = wf["aggregate"]
+    best_params = summary["best_strategy_params"]
+    overall_metrics = summary["best_metrics"]
+
+    # -----------------------------------------------------------------------
+    # 1. Per-window breakdown with regime hints
+    # -----------------------------------------------------------------------
+    def _regime_hint(oos_sharpe: float, oos_trades: int) -> str:
+        """Infer market regime from OOS performance."""
+        if oos_trades < 3:
+            return "NO_SIGNAL"       # signal barely fired — flat/sideways market
+        if oos_sharpe > 1.0:
+            return "TRENDING"        # momentum worked well — trending market
+        if oos_sharpe > 0.0:
+            return "WEAK_TREND"      # momentum marginally positive
+        if oos_sharpe > -1.0:
+            return "CHOPPY"          # momentum struggled — mean-reverting
+        return "ADVERSE"             # momentum actively hurt — strong reversal
+
+    def _quarter(date_str: str) -> str:
+        month = int(date_str[5:7])
+        return f"Q{(month - 1) // 3 + 1}"
+
+    window_analysis = []
+    param_fingerprints = []
+
+    for i, w in enumerate(windows):
+        oos_sharpe = w["oos_sharpe"]
+        oos_trades = w["oos_total_trades"]
+        is_sharpe  = w["in_sample_sharpe"]
+        params     = w["chosen_params"]
+
+        # Param fingerprint — exclude signal_column for comparison
+        fingerprint = {
+            k: v for k, v in params.items()
+            if k != "signal_column"
+        }
+        param_fingerprints.append(fingerprint)
+
+        window_analysis.append({
+            "window":          i + 1,
+            "train_period":    f"{w['train_start']} → {w['train_end']}",
+            "test_period":     f"{w['test_start']} → {w['test_end']}",
+            "test_quarter":    _quarter(w["test_start"]),
+            "in_sample_sharpe":   round(is_sharpe, 3),
+            "oos_sharpe":         round(oos_sharpe, 3),
+            "sharpe_drop":        round(is_sharpe - oos_sharpe, 3),
+            "oos_return_pct":     round(w["oos_total_return_pct"], 3),
+            "oos_drawdown_pct":   round(w["oos_max_drawdown_pct"], 3),
+            "oos_trades":         oos_trades,
+            "regime_hint":        _regime_hint(oos_sharpe, oos_trades),
+            "chosen_params": {
+                "entry_threshold": params.get("entry_threshold"),
+                "exit_threshold":  params.get("exit_threshold"),
+                "holding_period":  params.get("holding_period"),
+                "stop_loss":       params.get("stop_loss"),
+                "take_profit":     params.get("take_profit"),
+            },
+        })
+
+    # -----------------------------------------------------------------------
+    # 2. Parameter stability analysis
+    # -----------------------------------------------------------------------
+    def _fingerprint_str(fp: dict) -> str:
+        return json.dumps(fp, sort_keys=True)
+
+    fingerprint_strs = [_fingerprint_str(fp) for fp in param_fingerprints]
+    most_common_fp   = Counter(fingerprint_strs).most_common(1)[0]
+    stability_pct    = round(most_common_fp[1] / len(fingerprint_strs) * 100, 1)
+    most_common_params = json.loads(most_common_fp[0])
+
+    # Track param shifts window-to-window
+    param_shifts = []
+    for i in range(1, len(fingerprint_strs)):
+        if fingerprint_strs[i] != fingerprint_strs[i - 1]:
+            param_shifts.append({
+                "at_window": i + 1,
+                "from": param_fingerprints[i - 1],
+                "to":   param_fingerprints[i],
+            })
+
+    # Individual param consistency
+    param_consistency = {}
+    for key in ["entry_threshold", "exit_threshold", "holding_period", "stop_loss", "take_profit"]:
+        vals = [fp.get(key) for fp in param_fingerprints]
+        unique_vals = list(set(str(v) for v in vals))
+        most_common_val = Counter(str(v) for v in vals).most_common(1)[0]
+        param_consistency[key] = {
+            "most_common_value": param_fingerprints[0][key]
+                                 if most_common_val[0] == str(param_fingerprints[0][key])
+                                 else most_common_val[0],
+            "appeared_in_pct_of_windows": round(most_common_val[1] / len(vals) * 100, 1),
+            "n_unique_values":  len(unique_vals),
+        }
+
+    param_stability = {
+        "stability_score_pct":      stability_pct,
+        "most_stable_param_set":    most_common_params,
+        "n_param_shifts":           len(param_shifts),
+        "param_shifts":             param_shifts[:5],   # cap to 5 for context size
+        "per_param_consistency":    param_consistency,
+        "interpretation": (
+            "VERY_STABLE"   if stability_pct >= 60 else
+            "MODERATELY_STABLE" if stability_pct >= 40 else
+            "UNSTABLE"
+        ),
+    }
+
+    # -----------------------------------------------------------------------
+    # 3. Seasonality analysis
+    # -----------------------------------------------------------------------
+    quarter_performance: dict = defaultdict(list)
+    for w in window_analysis:
+        quarter_performance[w["test_quarter"]].append(w["oos_sharpe"])
+
+    seasonality = {}
+    for q, sharpes in sorted(quarter_performance.items()):
+        seasonality[q] = {
+            "n_windows":     len(sharpes),
+            "mean_oos_sharpe": round(statistics.mean(sharpes), 3),
+            "best_oos_sharpe": round(max(sharpes), 3),
+            "worst_oos_sharpe": round(min(sharpes), 3),
+            "positive_windows": sum(1 for s in sharpes if s > 0),
+        }
+
+    best_quarter  = max(seasonality, key=lambda q: seasonality[q]["mean_oos_sharpe"])
+    worst_quarter = min(seasonality, key=lambda q: seasonality[q]["mean_oos_sharpe"])
+
+    # -----------------------------------------------------------------------
+    # 4. Signal health from trade log
+    # -----------------------------------------------------------------------
+    symbol_stats: dict = defaultdict(lambda: {"trades": 0, "wins": 0, "pnls": []})
+    monthly_trades: dict = defaultdict(list)
+
+    for trade in trade_log:
+        sym  = trade.get("symbol", "UNKNOWN")
+        pnl  = trade.get("pnl_pct", 0.0)
+        date = trade.get("entry_date", "")[:7]    # YYYY-MM
+        symbol_stats[sym]["trades"] += 1
+        symbol_stats[sym]["pnls"].append(pnl)
+        if pnl > 0:
+            symbol_stats[sym]["wins"] += 1
+        monthly_trades[date].append(pnl)
+
+    symbol_breakdown = {}
+    for sym, stats in symbol_stats.items():
+        pnls = stats["pnls"]
+        symbol_breakdown[sym] = {
+            "total_trades":  stats["trades"],
+            "win_rate_pct":  round(stats["wins"] / stats["trades"] * 100, 1) if stats["trades"] else 0,
+            "avg_pnl_pct":   round(statistics.mean(pnls), 3) if pnls else 0,
+            "total_pnl_pct": round(sum(pnls), 3),
+        }
+
+    # Monthly trade counts — helps identify if signal fires consistently
+    monthly_counts = {
+        month: {
+            "n_trades":   len(pnls),
+            "avg_pnl_pct": round(statistics.mean(pnls), 3) if pnls else 0,
+        }
+        for month, pnls in sorted(monthly_trades.items())
+    }
+
+    avg_monthly_trades = round(
+        statistics.mean(v["n_trades"] for v in monthly_counts.values()), 1
+    ) if monthly_counts else 0
+
+    signal_health = {
+        "total_trades":           overall_metrics["total_trades"],
+        "avg_monthly_trades":     avg_monthly_trades,
+        "overall_win_rate_pct":   overall_metrics["win_rate_pct"],
+        "avg_trade_pnl_pct":      overall_metrics["avg_trade_pnl_pct"],
+        "best_trade_pnl_pct":     overall_metrics["best_trade_pnl_pct"],
+        "worst_trade_pnl_pct":    overall_metrics["worst_trade_pnl_pct"],
+        "symbol_breakdown":       symbol_breakdown,
+        "monthly_trade_counts":   monthly_counts,
+        "signal_firing_regularity": (
+            "CONSISTENT"  if avg_monthly_trades >= 4 else
+            "INTERMITTENT" if avg_monthly_trades >= 2 else
+            "SPARSE"
+        ),
+    }
+
+    # -----------------------------------------------------------------------
+    # 5. Pattern detection
+    # -----------------------------------------------------------------------
+    oos_sharpes = [w["oos_sharpe"] for w in window_analysis]
+    positive_windows = [w for w in window_analysis if w["oos_sharpe"] > 0]
+    negative_windows = [w for w in window_analysis if w["oos_sharpe"] <= 0]
+
+    # Longest consecutive streak of positive/negative OOS windows
+    def _max_streak(vals: list, positive: bool) -> int:
+        max_s = cur_s = 0
+        for v in vals:
+            if (v > 0) == positive:
+                cur_s += 1
+                max_s = max(max_s, cur_s)
+            else:
+                cur_s = 0
+        return max_s
+
+    # OOS trend — is performance improving or declining over time?
+    n = len(oos_sharpes)
+    first_half_mean = statistics.mean(oos_sharpes[:n // 2]) if n >= 2 else 0
+    second_half_mean = statistics.mean(oos_sharpes[n // 2:]) if n >= 2 else 0
+    trend_direction = (
+        "IMPROVING"  if second_half_mean - first_half_mean > 0.3 else
+        "DECLINING"  if first_half_mean - second_half_mean > 0.3 else
+        "FLAT"
+    )
+
+    # Best and worst windows
+    best_window  = max(window_analysis, key=lambda w: w["oos_sharpe"])
+    worst_window = min(window_analysis, key=lambda w: w["oos_sharpe"])
+
+    patterns = {
+        "n_positive_oos_windows":   len(positive_windows),
+        "n_negative_oos_windows":   len(negative_windows),
+        "pct_positive_windows":     round(len(positive_windows) / len(windows) * 100, 1),
+        "max_consecutive_positive": _max_streak(oos_sharpes, True),
+        "max_consecutive_negative": _max_streak(oos_sharpes, False),
+        "oos_trend":                trend_direction,
+        "first_half_mean_oos":      round(first_half_mean, 3),
+        "second_half_mean_oos":     round(second_half_mean, 3),
+        "best_window": {
+            "period":     best_window["test_period"],
+            "quarter":    best_window["test_quarter"],
+            "oos_sharpe": best_window["oos_sharpe"],
+            "regime":     best_window["regime_hint"],
+            "params":     best_window["chosen_params"],
+        },
+        "worst_window": {
+            "period":     worst_window["test_period"],
+            "quarter":    worst_window["test_quarter"],
+            "oos_sharpe": worst_window["oos_sharpe"],
+            "regime":     worst_window["regime_hint"],
+            "params":     worst_window["chosen_params"],
+        },
+        "regime_distribution": dict(
+            Counter(w["regime_hint"] for w in window_analysis)
+        ),
+    }
+
+    # -----------------------------------------------------------------------
+    # 6. Key questions for the LLM to reason over
+    # -----------------------------------------------------------------------
+    reasoning_prompts = [
+        "Is the overfit gap explained by genuine market regime changes, "
+        "or is the strategy fundamentally overfit to noise?",
+
+        f"The best OOS windows were in {best_quarter} and the worst in {worst_quarter}. "
+        "Is there a seasonal pattern worth exploiting, or is this random?",
+
+        f"Param stability is {param_stability['interpretation']} "
+        f"({stability_pct}% of windows chose the same params). "
+        "Does this suggest the strategy has a robust core, or is it fragile?",
+
+        f"The signal fires {signal_health['signal_firing_regularity']} "
+        f"(avg {avg_monthly_trades} trades/month). "
+        "Is this frequent enough to be statistically meaningful?",
+
+        f"Regime distribution: {patterns['regime_distribution']}. "
+        "If most windows are CHOPPY or ADVERSE, should we abandon momentum "
+        "or look for a regime filter to only trade when conditions are TRENDING?",
+
+        "Looking at the per-symbol breakdown, are returns concentrated in "
+        "one symbol (lucky) or distributed across all symbols (robust)?",
+
+        "Given all of the above, what is the single most important change "
+        "you would make to improve this strategy's OOS performance?",
+    ]
+
+    # -----------------------------------------------------------------------
+    # Final payload
+    # -----------------------------------------------------------------------
+    log.info("-" * 60)
+    log.info("analyze_strategy COMPLETE")
+    log.info("  Param stability      : %s (%.1f%%)", param_stability["interpretation"], stability_pct)
+    log.info("  Best quarter         : %s (OOS Sharpe %.3f)", best_quarter, seasonality[best_quarter]["mean_oos_sharpe"])
+    log.info("  Worst quarter        : %s (OOS Sharpe %.3f)", worst_quarter, seasonality[worst_quarter]["mean_oos_sharpe"])
+    log.info("  OOS trend            : %s", trend_direction)
+    log.info("  Positive OOS windows : %d/%d", len(positive_windows), len(windows))
+    log.info("  Regime distribution  : %s", patterns["regime_distribution"])
+    log.info("  Signal regularity    : %s", signal_health["signal_firing_regularity"])
+    log.info("-" * 60)
+
+    return {
+        "status": "success",
+
+        # Overall context
+        "overall": {
+            "signal_column":     summary["signal_column"],
+            "best_params":       best_params,
+            "in_sample_sharpe":  overall_metrics["sharpe_ratio"],
+            "oos_sharpe":        round(agg["stitched_oos_sharpe"], 3),
+            "overfit_gap":       round(agg["overfit_gap"], 3),
+            "n_windows":         len(windows),
+            "dataset":           summary["dataset_file"],
+        },
+
+        # The 4 analysis dimensions
+        "window_by_window":  window_analysis,
+        "param_stability":   param_stability,
+        "seasonality":       {
+            "by_quarter":    seasonality,
+            "best_quarter":  best_quarter,
+            "worst_quarter": worst_quarter,
+        },
+        "signal_health":     signal_health,
+        "patterns":          patterns,
+
+        # What the LLM should reason over
+        "reasoning_questions": reasoning_prompts,
     }
 
 
