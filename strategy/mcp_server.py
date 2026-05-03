@@ -22,7 +22,9 @@ Tools exposed:
 from __future__ import annotations
 
 import json
+import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 
 # Allow flat imports (agent.py, models.py, etc.) from strategy/
@@ -30,6 +32,24 @@ STRATEGY_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(STRATEGY_DIR))
 
 from mcp.server.fastmcp import FastMCP
+
+# ---------------------------------------------------------------------------
+# Logging — writes to outputs/mcp_server.log so the user can tail -f it
+# ---------------------------------------------------------------------------
+LOG_DIR = STRATEGY_DIR / "outputs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_FILE = LOG_DIR / "mcp_server.log"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+    handlers=[
+        logging.FileHandler(LOG_FILE),
+        logging.StreamHandler(sys.stderr),  # also visible in MCP host logs
+    ],
+)
+log = logging.getLogger("strategy-mcp")
 
 from models import Constraints, DatasetConfig, SignalPackage
 from agent import StrategyBuilderAgent
@@ -39,11 +59,20 @@ from evaluator import walk_forward_evaluate
 
 mcp = FastMCP("strategy-agent")
 
-# Default paths — mirrors what the pipeline orchestrator uses
+# Default paths — all absolute so the server works regardless of cwd
 _DEFAULT_SIGNAL      = STRATEGY_DIR / "examples" / "signal_package.json"
-_DEFAULT_DATASET_CFG = STRATEGY_DIR / "examples" / "dataset_config.json"
 _DEFAULT_CONSTRAINTS = STRATEGY_DIR / "examples" / "constraints.json"
 _DEFAULT_OUTPUT_DIR  = STRATEGY_DIR / "outputs"
+
+# Build a dataset config that points to the absolute parquet path
+# so the data_loader never fails on a relative path resolution
+_DEFAULT_DATASET_CFG_PATH = STRATEGY_DIR / "examples" / "dataset_config.json"
+import json as _json
+_raw_cfg = _json.loads(_DEFAULT_DATASET_CFG_PATH.read_text())
+_raw_cfg["file_path"] = str(STRATEGY_DIR / "examples" / "sample_data.parquet")
+_DEFAULT_DATASET_CFG_ABS = STRATEGY_DIR / "examples" / "_dataset_config_abs.json"
+_DEFAULT_DATASET_CFG_ABS.write_text(_json.dumps(_raw_cfg, indent=2))
+_DEFAULT_DATASET_CFG = _DEFAULT_DATASET_CFG_ABS
 
 
 # ---------------------------------------------------------------------------
@@ -81,10 +110,22 @@ def run_backtest(
         mandate:              Investment objective for LLM ranking (e.g. "minimize drawdown").
         output_dir:           Where to write output JSON files.
     """
+    log.info("=" * 60)
+    log.info("TOOL: run_backtest called")
+    log.info("  signal_description : %s", signal_description)
+    log.info("  asset_class        : %s", asset_class)
+    log.info("  use_llm_search     : %s", use_llm_search_space)
+    log.info("  mandate            : %s", mandate or "(none)")
+    log.info("=" * 60)
+
     signal_package = SignalPackage.from_json(str(signal_path or _DEFAULT_SIGNAL))
     dataset_config = DatasetConfig.from_json(str(dataset_path or _DEFAULT_DATASET_CFG))
     constraints    = Constraints.from_json(str(constraints_path or _DEFAULT_CONSTRAINTS))
     out_dir        = str(output_dir or _DEFAULT_OUTPUT_DIR)
+
+    log.info("Dataset  : %s", dataset_config.file_path)
+    log.info("Signal   : %s", signal_package.signal_column)
+    log.info("Output   : %s", out_dir)
 
     agent = StrategyBuilderAgent(
         template_name="threshold_momentum",
@@ -101,6 +142,15 @@ def run_backtest(
         constraints=constraints,
         output_dir=out_dir,
     )
+
+    log.info("-" * 60)
+    log.info("run_backtest COMPLETE")
+    log.info("  Sharpe       : %.4f", report.metrics["sharpe_ratio"])
+    log.info("  CAGR         : %.2f%%", report.metrics["cagr_pct"])
+    log.info("  Max Drawdown : %.2f%%", report.metrics["max_drawdown_pct"])
+    log.info("  Total Trades : %d", report.metrics["total_trades"])
+    log.info("  Best Params  : %s", spec.params)
+    log.info("-" * 60)
 
     return {
         "status": "success",
@@ -154,6 +204,12 @@ def run_walk_forward(
         test_window_days:   Days of unseen data to validate on (default 60).
         output_dir:         Where to write walk_forward_report.json.
     """
+    log.info("=" * 60)
+    log.info("TOOL: run_walk_forward called")
+    log.info("  train_window_days : %d", train_window_days)
+    log.info("  test_window_days  : %d", test_window_days)
+    log.info("=" * 60)
+
     signal_package = SignalPackage.from_json(str(signal_path or _DEFAULT_SIGNAL))
     dataset_config = DatasetConfig.from_json(str(dataset_path or _DEFAULT_DATASET_CFG))
     constraints    = Constraints.from_json(str(constraints_path or _DEFAULT_CONSTRAINTS))
@@ -177,6 +233,19 @@ def run_walk_forward(
     report_path.write_text(json.dumps(wf_report, indent=2, default=str))
 
     agg = wf_report["aggregate"]
+    log.info("-" * 60)
+    log.info("run_walk_forward COMPLETE")
+    log.info("  Windows          : %d", wf_report["config"]["n_windows"])
+    log.info("  Mean IS Sharpe   : %.4f", agg["mean_in_sample_sharpe"])
+    log.info("  Mean OOS Sharpe  : %.4f", agg["mean_oos_sharpe"])
+    log.info("  Overfit Gap      : %.4f", agg["overfit_gap"])
+    log.info("  Trust Verdict    : %s", (
+        "TRUSTWORTHY"    if agg["overfit_gap"] < 0.3 else
+        "BORDERLINE"     if agg["overfit_gap"] < 0.6 else
+        "LIKELY_OVERFIT"
+    ))
+    log.info("-" * 60)
+
     return {
         "status":                "success",
         "n_windows":             wf_report["config"]["n_windows"],
@@ -219,7 +288,12 @@ def get_recommendation(output_dir: str = "") -> dict:
     summary_path = out_dir / "summary.json"
     wf_path      = out_dir / "walk_forward_report.json"
 
+    log.info("=" * 60)
+    log.info("TOOL: get_recommendation called")
+    log.info("=" * 60)
+
     if not summary_path.exists():
+        log.warning("No summary.json found — run_backtest must be called first")
         return {
             "status":  "error",
             "message": "No summary.json found. Run run_backtest first.",
@@ -291,6 +365,23 @@ def get_recommendation(output_dir: str = "") -> dict:
         verdict = "STRONG_YES"
     else:
         verdict = "WEAK_YES"
+
+    log.info("-" * 60)
+    log.info("get_recommendation COMPLETE")
+    log.info("  Verdict          : %s", verdict)
+    log.info("  IS Sharpe        : %.4f", sharpe)
+    log.info("  OOS Sharpe       : %s", f"{oos_sharpe:.4f}" if oos_sharpe else "N/A")
+    log.info("  Overfit Gap      : %s", f"{overfit_gap:.4f}" if overfit_gap else "N/A")
+    log.info("  Max Drawdown     : %.2f%%", drawdown)
+    log.info("  Position Size    : %.0f%%", (
+        10 if verdict == "STRONG_YES" else
+        5  if verdict == "WEAK_YES"   else 0
+    ))
+    if issues:
+        log.info("  Issues:")
+        for issue in issues:
+            log.info("    - %s", issue)
+    log.info("-" * 60)
 
     return {
         "status":  "success",
