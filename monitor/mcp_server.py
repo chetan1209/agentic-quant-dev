@@ -1,0 +1,521 @@
+"""
+monitor/mcp_server.py
+---------------------
+MCP server for live position monitoring in paper/live trading.
+
+Tools:
+    start_monitor        — register a position to watch (after order is placed)
+    get_position_health  — poll IBKR for current price, compute health snapshot
+    stop_monitor         — deregister a position (after close)
+    get_all_monitors     — return health of all active monitored positions
+
+How it works
+------------
+After the execution agent places an order, the orchestrator calls start_monitor
+with the symbol and strategy spec. Every time get_position_health is called
+(expected every 15 min during market hours), it:
+
+  1. Gets the current price from IBKR market data (or simulates if unavailable)
+  2. Recomputes the signal value (momentum_5d) from recent price history
+  3. Returns a structured health snapshot the LLM reasons over to decide:
+       - HOLD        (everything fine)
+       - WARN        (signal weakening, approaching stop)
+       - EXIT_NOW    (stop hit, or strong signal reversal)
+       - RE_RESEARCH (market regime changed completely)
+       - INGEST_MORE (need fresher data to recompute signal)
+
+The LLM (not hardcoded rules) makes the final routing decision.
+
+State is persisted in monitor/outputs/monitor_state.json.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+MONITOR_DIR  = Path(__file__).resolve().parent
+PROJECT_ROOT = MONITOR_DIR.parent
+EXEC_SRC_DIR = PROJECT_ROOT / "execution" / "src"
+sys.path.insert(0, str(EXEC_SRC_DIR))
+
+from mcp.server.fastmcp import FastMCP
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+LOG_DIR = MONITOR_DIR / "outputs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+    handlers=[
+        logging.FileHandler(LOG_DIR / "mcp_server.log"),
+        logging.StreamHandler(sys.stderr),
+    ],
+)
+log = logging.getLogger("monitor-mcp")
+
+mcp = FastMCP("monitor-agent")
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+_STATE_FILE = LOG_DIR / "monitor_state.json"
+
+def _load_state() -> dict:
+    if _STATE_FILE.exists():
+        try:
+            return json.loads(_STATE_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+def _save_state(state: dict) -> None:
+    _STATE_FILE.write_text(json.dumps(state, indent=2, default=str))
+
+# ---------------------------------------------------------------------------
+# IBKR connection (shared with execution agent if possible)
+# ---------------------------------------------------------------------------
+_ib = None
+_IBKR_AVAILABLE = False
+
+def _try_ibkr(host: str = "127.0.0.1", port: int = 7497, client_id: int = 3):
+    global _ib, _IBKR_AVAILABLE
+    try:
+        from ib_insync import IB
+        ib = IB()
+        ib.connect(host, port, clientId=client_id, timeout=3)
+        _ib = ib
+        _IBKR_AVAILABLE = True
+        log.info("✅ Monitor connected to IBKR at %s:%d", host, port)
+    except Exception as exc:
+        log.info("⚠️  IBKR unavailable for monitor (%s) — will simulate prices", exc)
+
+_try_ibkr()
+
+
+def _get_live_price(symbol: str) -> float | None:
+    """Fetch current market price from IBKR. Returns None if unavailable."""
+    if not _IBKR_AVAILABLE or _ib is None:
+        return None
+    try:
+        from ib_insync import Stock
+        contract = Stock(symbol, "SMART", "USD")
+        ticker   = _ib.reqMktData(contract, "", False, False)
+        _ib.sleep(1.5)
+        price = ticker.last or ticker.close or ticker.bid
+        _ib.cancelMktData(contract)
+        if price and price > 0:
+            log.info("Live price %s = %.4f", symbol, price)
+            return float(price)
+    except Exception as exc:
+        log.warning("Failed to get live price for %s: %s", symbol, exc)
+    return None
+
+
+def _simulate_price(entry_price: float, hours_held: float) -> float:
+    """
+    Simulate a price for dry-run mode using a simple random walk seeded
+    by the entry price and time held. Deterministic for the same inputs.
+    """
+    import math
+    # Simulate ~15% annualised vol, daily drift ~0
+    vol_per_hour = 0.15 / math.sqrt(252 * 6.5)   # 6.5 trading hours/day
+    # Use hours_held as a deterministic seed offset
+    drift = vol_per_hour * hours_held * 0.1        # slight drift
+    noise = vol_per_hour * math.sin(hours_held * 1.7) * hours_held ** 0.5
+    return round(entry_price * (1 + drift + noise), 4)
+
+
+def _compute_signal(symbol: str, parquet_path: str, current_price: float,
+                    signal_column: str = "momentum_5d") -> float | None:
+    """
+    Recompute the signal value using the most recent available price data
+    plus the current live price appended to the series.
+
+    Returns None if data is unavailable.
+    """
+    if not parquet_path or not Path(parquet_path).exists():
+        return None
+    try:
+        import pandas as pd
+        df = pd.read_parquet(parquet_path)
+
+        # Filter to this symbol if multi-symbol parquet
+        if "symbol" in df.columns:
+            df = df[df["symbol"] == symbol]
+
+        # Ensure sorted by date
+        date_col = "date" if "date" in df.columns else df.columns[0]
+        df = df.sort_values(date_col)
+
+        price_col = "close" if "close" in df.columns else "price"
+        prices = list(df[price_col].values)
+        prices.append(current_price)   # append today's live price
+
+        if "momentum" in signal_column and "5" in signal_column:
+            if len(prices) >= 6:
+                val = (prices[-1] - prices[-6]) / prices[-6]
+                return round(float(val), 6)
+        elif "momentum" in signal_column and "10" in signal_column:
+            if len(prices) >= 11:
+                val = (prices[-1] - prices[-11]) / prices[-11]
+                return round(float(val), 6)
+        elif "returns" in signal_column:
+            if len(prices) >= 2:
+                import math
+                return round(float(math.log(prices[-1] / prices[-2])), 6)
+
+        return None
+    except Exception as exc:
+        log.warning("Could not recompute signal: %s", exc)
+        return None
+
+
+def _hours_since(iso_timestamp: str) -> float:
+    """Return hours elapsed since an ISO timestamp."""
+    try:
+        then = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
+        now  = datetime.now(timezone.utc)
+        return (now - then).total_seconds() / 3600
+    except Exception:
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Tool 1: start_monitor
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def start_monitor(
+    symbol: str,
+    entry_price: float,
+    quantity: int,
+    strategy_spec_path: str = "",
+    parquet_path: str = "",
+    signal_column: str = "momentum_5d",
+    entry_signal_value: float = 0.0,
+) -> dict:
+    """
+    Register a position to monitor after an order has been placed.
+
+    Call this immediately after the execution agent confirms an order fill.
+    Stores position metadata so subsequent get_position_health calls can
+    compute health snapshots without requiring repeated context.
+
+    Args:
+        symbol:              Ticker symbol.
+        entry_price:         Price at which the position was opened.
+        quantity:            Number of shares held.
+        strategy_spec_path:  Path to strategy_spec.json (for stop/take-profit params).
+        parquet_path:        Path to market data parquet (for signal recomputation).
+        signal_column:       Name of the signal column (e.g. "momentum_5d").
+        entry_signal_value:  Signal value at the time of entry (for comparison).
+    """
+    log.info("=" * 60)
+    log.info("TOOL: start_monitor  %s  qty=%d  entry=%.2f", symbol, quantity, entry_price)
+    log.info("=" * 60)
+
+    # Load strategy spec for stop/take-profit
+    stop_loss_pct   = 0.05    # defaults
+    take_profit_pct = 0.10
+    holding_period_days = 5
+
+    if strategy_spec_path and Path(strategy_spec_path).exists():
+        spec   = json.loads(Path(strategy_spec_path).read_text())
+        params = spec.get("params", {})
+        if params.get("stop_loss"):
+            stop_loss_pct = float(params["stop_loss"])
+        if params.get("take_profit"):
+            take_profit_pct = float(params["take_profit"])
+        if params.get("holding_period"):
+            holding_period_days = int(params["holding_period"])
+
+    state = _load_state()
+    state[symbol] = {
+        "symbol":               symbol,
+        "entry_price":          entry_price,
+        "quantity":             quantity,
+        "entry_timestamp":      datetime.now(timezone.utc).isoformat(),
+        "stop_loss_pct":        stop_loss_pct,
+        "take_profit_pct":      take_profit_pct,
+        "holding_period_days":  holding_period_days,
+        "signal_column":        signal_column,
+        "entry_signal_value":   entry_signal_value,
+        "parquet_path":         parquet_path,
+        "strategy_spec_path":   strategy_spec_path,
+        "last_check":           None,
+        "n_checks":             0,
+        "alert_history":        [],
+    }
+    _save_state(state)
+
+    stop_price   = round(entry_price * (1 - stop_loss_pct), 4)
+    target_price = round(entry_price * (1 + take_profit_pct), 4) if take_profit_pct else None
+
+    log.info("Monitor registered: %s  stop=%.2f  target=%s  max_hold=%dd",
+             symbol, stop_price, f"{target_price:.2f}" if target_price else "none", holding_period_days)
+
+    return {
+        "status":               "monitoring",
+        "symbol":               symbol,
+        "entry_price":          entry_price,
+        "stop_loss_price":      stop_price,
+        "take_profit_price":    target_price,
+        "holding_period_days":  holding_period_days,
+        "signal_column":        signal_column,
+        "monitor_state_path":   str(_STATE_FILE),
+        "poll_recommendation":  "Call get_position_health every 15 minutes during market hours (9:30am–4pm ET).",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 2: get_position_health
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_position_health(symbol: str) -> dict:
+    """
+    Get a real-time health snapshot of a monitored position.
+
+    Fetches current price from IBKR (or simulates), recomputes the signal
+    value, and returns structured data the LLM should reason over to decide:
+      HOLD        — position healthy, keep running
+      WARN        — signal weakening or approaching stop, monitor closely
+      EXIT_NOW    — stop loss hit, or strong signal reversal — close immediately
+      RE_RESEARCH — market regime has fundamentally changed
+      INGEST_MORE — need fresher data to make a confident decision
+
+    The LLM makes the final routing decision — this tool only computes the facts.
+
+    Args:
+        symbol: Ticker to check.
+    """
+    log.info("TOOL: get_position_health  %s", symbol)
+
+    state = _load_state()
+    if symbol not in state:
+        return {
+            "status":  "error",
+            "message": f"{symbol} is not being monitored. Call start_monitor first.",
+        }
+
+    pos = state[symbol]
+    entry_price         = pos["entry_price"]
+    quantity            = pos["quantity"]
+    stop_loss_pct       = pos["stop_loss_pct"]
+    take_profit_pct     = pos["take_profit_pct"]
+    holding_period_days = pos["holding_period_days"]
+    signal_column       = pos["signal_column"]
+    entry_signal_value  = pos["entry_signal_value"]
+    entry_ts            = pos["entry_timestamp"]
+    parquet_path        = pos.get("parquet_path", "")
+
+    hours_held = _hours_since(entry_ts)
+    days_held  = hours_held / 24.0
+
+    # --- Get current price ---
+    current_price = _get_live_price(symbol)
+    price_source  = "ibkr_live"
+    if current_price is None:
+        current_price = _simulate_price(entry_price, hours_held)
+        price_source  = "simulated"
+
+    # --- P&L calculations ---
+    unrealized_pnl     = quantity * (current_price - entry_price)
+    unrealized_pnl_pct = (current_price - entry_price) / entry_price * 100
+
+    # --- Stop / target levels ---
+    stop_loss_price   = entry_price * (1 - stop_loss_pct)
+    take_profit_price = entry_price * (1 + take_profit_pct) if take_profit_pct else None
+
+    stop_loss_hit   = current_price <= stop_loss_price
+    take_profit_hit = take_profit_price and current_price >= take_profit_price
+    max_hold_hit    = days_held >= holding_period_days
+
+    pct_to_stop    = (current_price - stop_loss_price) / entry_price * 100
+    pct_to_target  = ((take_profit_price - current_price) / entry_price * 100) if take_profit_price else None
+
+    # --- Signal health ---
+    current_signal = _compute_signal(symbol, parquet_path, current_price, signal_column)
+    signal_reversed = (
+        current_signal is not None and
+        entry_signal_value != 0 and
+        (current_signal < 0) != (entry_signal_value < 0)
+    )
+    signal_weakened = (
+        current_signal is not None and
+        entry_signal_value != 0 and
+        abs(current_signal) < abs(entry_signal_value) * 0.5
+    )
+
+    # --- Update state ---
+    pos["last_check"]  = datetime.now(timezone.utc).isoformat()
+    pos["n_checks"]   += 1
+    _save_state(state)
+
+    now_utc = datetime.now(timezone.utc)
+    market_open  = now_utc.replace(hour=13, minute=30, second=0)   # 9:30am ET = 13:30 UTC
+    market_close = now_utc.replace(hour=21, minute=0, second=0)    # 4:00pm ET = 21:00 UTC
+    is_market_hours = market_open <= now_utc <= market_close and now_utc.weekday() < 5
+
+    health_snapshot = {
+        # Position facts
+        "symbol":               symbol,
+        "quantity":             quantity,
+        "entry_price":          round(entry_price, 4),
+        "current_price":        round(current_price, 4),
+        "price_source":         price_source,
+        "unrealized_pnl":       round(unrealized_pnl, 2),
+        "unrealized_pnl_pct":   round(unrealized_pnl_pct, 3),
+
+        # Time
+        "hours_held":           round(hours_held, 1),
+        "days_held":            round(days_held, 2),
+        "holding_period_days":  holding_period_days,
+        "days_remaining":       round(holding_period_days - days_held, 2),
+        "max_hold_hit":         max_hold_hit,
+
+        # Risk levels
+        "stop_loss_price":      round(stop_loss_price, 4),
+        "take_profit_price":    round(take_profit_price, 4) if take_profit_price else None,
+        "stop_loss_hit":        stop_loss_hit,
+        "take_profit_hit":      bool(take_profit_hit),
+        "pct_to_stop_loss":     round(pct_to_stop, 3),
+        "pct_to_take_profit":   round(pct_to_target, 3) if pct_to_target else None,
+
+        # Signal state
+        "signal_column":        signal_column,
+        "entry_signal_value":   round(entry_signal_value, 6) if entry_signal_value else None,
+        "current_signal_value": round(current_signal, 6) if current_signal is not None else None,
+        "signal_reversed":      signal_reversed,
+        "signal_weakened":      signal_weakened,
+        "signal_data_available": current_signal is not None,
+
+        # Context
+        "is_market_hours":      is_market_hours,
+        "n_checks_so_far":      pos["n_checks"],
+        "last_check":           pos["last_check"],
+
+        # Reasoning hints (facts only — LLM decides what to do)
+        "flags": {
+            "stop_loss_hit":         stop_loss_hit,
+            "take_profit_hit":       bool(take_profit_hit),
+            "max_holding_hit":       max_hold_hit,
+            "signal_reversed":       signal_reversed,
+            "signal_weakened":       signal_weakened,
+            "approaching_stop":      pct_to_stop < 1.0,   # within 1% of stop
+            "data_stale":            not current_signal is not None and parquet_path != "",
+        },
+
+        # Suggested questions for the LLM to answer
+        "reasoning_questions": [
+            f"Stop loss is at {stop_loss_price:.2f} and current price is {current_price:.2f} "
+            f"({pct_to_stop:.2f}% buffer). Is the position at risk of hitting the stop?",
+
+            f"The signal ({signal_column}) was {entry_signal_value:.4f} at entry and is now "
+            f"{current_signal:.4f if current_signal else 'unknown'}. "
+            "Has the signal that justified entry reversed or degraded?",
+
+            f"Position has been held for {days_held:.1f} of {holding_period_days} max days. "
+            "Should we hold to the full period or exit early given current conditions?",
+
+            "Given the unrealized P&L, stop distance, signal state, and time remaining: "
+            "should we HOLD, WARN, EXIT_NOW, RE_RESEARCH, or INGEST_MORE?",
+        ],
+    }
+
+    log.info("Health: %s  price=%.2f(%s)  pnl=%.2f%%  stop_hit=%s  signal_reversed=%s",
+             symbol, current_price, price_source, unrealized_pnl_pct,
+             stop_loss_hit, signal_reversed)
+
+    return {"status": "success", **health_snapshot}
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: stop_monitor
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def stop_monitor(symbol: str, reason: str = "") -> dict:
+    """
+    Remove a symbol from active monitoring (call after position is closed).
+
+    Args:
+        symbol: Ticker to stop monitoring.
+        reason: Why monitoring ended (e.g. "stop_loss_hit", "take_profit_hit", "manual_close").
+    """
+    log.info("TOOL: stop_monitor  %s  reason=%s", symbol, reason or "(none)")
+
+    state = _load_state()
+    if symbol not in state:
+        return {"status": "error", "message": f"{symbol} was not being monitored."}
+
+    pos = state.pop(symbol)
+    _save_state(state)
+
+    hours = _hours_since(pos["entry_timestamp"])
+    log.info("Monitor stopped: %s  held=%.1fh  checks=%d  reason=%s",
+             symbol, hours, pos["n_checks"], reason)
+
+    return {
+        "status":        "stopped",
+        "symbol":        symbol,
+        "reason":        reason,
+        "hours_held":    round(hours, 1),
+        "total_checks":  pos["n_checks"],
+        "entry_price":   pos["entry_price"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 4: get_all_monitors
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_all_monitors() -> dict:
+    """
+    Return the health snapshot of all actively monitored positions.
+
+    Useful for the orchestrator to survey the full portfolio state at once.
+    """
+    log.info("TOOL: get_all_monitors")
+
+    state = _load_state()
+    if not state:
+        return {"status": "success", "message": "No positions currently monitored.", "positions": {}}
+
+    results = {}
+    for symbol in state:
+        results[symbol] = get_position_health(symbol)
+
+    # Aggregate flags — any position needing attention?
+    any_stop_hit   = any(r.get("stop_loss_hit", False) for r in results.values())
+    any_reversed   = any(r.get("signal_reversed", False) for r in results.values())
+    any_max_hold   = any(r.get("max_hold_hit", False) for r in results.values())
+
+    return {
+        "status":         "success",
+        "n_monitored":    len(results),
+        "positions":      results,
+        "portfolio_flags": {
+            "any_stop_hit":    any_stop_hit,
+            "any_reversed":    any_reversed,
+            "any_max_hold_hit": any_max_hold,
+            "action_required": any_stop_hit or any_reversed or any_max_hold,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    mcp.run()
