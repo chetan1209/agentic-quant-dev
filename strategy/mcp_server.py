@@ -13,21 +13,25 @@ Or register in Claude Desktop / any MCP host via:
     }
 
 Tools exposed:
-    run_backtest          -- in-sample grid search, returns best params + metrics
-    run_walk_forward      -- walk-forward validation, returns OOS Sharpe + overfit gap
-    get_recommendation    -- reads latest outputs, returns risk verdict
-    get_overfitting_gap   -- quick check: IS Sharpe vs OOS Sharpe from last WF run
-    analyze_strategy      -- deep structured analysis for LLM reasoning (param stability,
-                             regime detection, seasonality, signal health, pattern detection)
+    run_backtest       -- in-sample grid search, returns best params + metrics
+    run_walk_forward   -- walk-forward validation, returns OOS Sharpe + overfit gap
+    get_recommendation -- builds structured analysis, calls Claude to reason over it,
+                          returns qualitative verdict + one-line reason + fix suggestion.
+                          Falls back to mechanical threshold logic if Claude unavailable.
+    get_overfitting_gap -- quick check: IS Sharpe vs OOS Sharpe from last WF run
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import statistics
 import sys
-from datetime import datetime
+from collections import Counter, defaultdict
 from pathlib import Path
+
+import requests
 
 # Allow flat imports (agent.py, models.py, etc.) from strategy/
 STRATEGY_DIR = Path(__file__).resolve().parent
@@ -65,16 +69,45 @@ mcp = FastMCP("strategy-agent")
 _DEFAULT_SIGNAL      = STRATEGY_DIR / "examples" / "signal_package.json"
 _DEFAULT_CONSTRAINTS = STRATEGY_DIR / "examples" / "constraints.json"
 _DEFAULT_OUTPUT_DIR  = STRATEGY_DIR / "outputs"
+_DEFAULT_PARQUET     = STRATEGY_DIR / "examples" / "sample_data.parquet"
 
-# Build a dataset config that points to the absolute parquet path
-# so the data_loader never fails on a relative path resolution
-_DEFAULT_DATASET_CFG_PATH = STRATEGY_DIR / "examples" / "dataset_config.json"
-import json as _json
-_raw_cfg = _json.loads(_DEFAULT_DATASET_CFG_PATH.read_text())
-_raw_cfg["file_path"] = str(STRATEGY_DIR / "examples" / "sample_data.parquet")
-_DEFAULT_DATASET_CFG_ABS = STRATEGY_DIR / "examples" / "_dataset_config_abs.json"
-_DEFAULT_DATASET_CFG_ABS.write_text(_json.dumps(_raw_cfg, indent=2))
-_DEFAULT_DATASET_CFG = _DEFAULT_DATASET_CFG_ABS
+# Orchestrator reasoning prompt — sent as system message in get_recommendation
+_ORCHESTRATOR_PROMPT = (STRATEGY_DIR / "orchestrator_prompt.md").read_text()
+
+# NCSA API credentials — load from strategy/.env or environment
+from dotenv import load_dotenv
+load_dotenv(STRATEGY_DIR / ".env")
+
+_NCSA_URL     = "https://chat.illinois.edu/api/chat-api/chat"
+_NCSA_API_KEY = os.environ.get("NCSA_API_KEY", "").strip()
+_NCSA_MODEL   = os.environ.get("NCSA_MODEL", "llama4:16x17b").strip()
+_NCSA_COURSE  = os.environ.get("NCSA_COURSE_NAME", "IE-421_chetan").strip()
+_HAS_NCSA     = bool(_NCSA_API_KEY)
+
+if not _HAS_NCSA:
+    log.warning("NCSA_API_KEY not set — get_recommendation will use mechanical fallback")
+
+
+def _collect_stream(response: requests.Response) -> str:
+    """Collect a streaming NCSA SSE response into a single string."""
+    parts = []
+    for raw_line in response.iter_lines():
+        if not raw_line:
+            continue
+        line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+        if not line.startswith("data: "):
+            continue
+        payload = line[6:]
+        if payload.strip() == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+            delta = chunk["choices"][0].get("delta", {}).get("content", "")
+            if delta:
+                parts.append(delta)
+        except (json.JSONDecodeError, KeyError, IndexError):
+            continue
+    return "".join(parts).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +154,11 @@ def run_backtest(
     log.info("=" * 60)
 
     signal_package = SignalPackage.from_json(str(signal_path or _DEFAULT_SIGNAL))
-    dataset_config = DatasetConfig.from_json(str(dataset_path or _DEFAULT_DATASET_CFG))
+    dataset_config = (
+        DatasetConfig(file_path=dataset_path)
+        if dataset_path
+        else DatasetConfig(file_path=str(_DEFAULT_PARQUET))
+    )
     constraints    = Constraints.from_json(str(constraints_path or _DEFAULT_CONSTRAINTS))
     out_dir        = str(output_dir or _DEFAULT_OUTPUT_DIR)
 
@@ -213,7 +250,11 @@ def run_walk_forward(
     log.info("=" * 60)
 
     signal_package = SignalPackage.from_json(str(signal_path or _DEFAULT_SIGNAL))
-    dataset_config = DatasetConfig.from_json(str(dataset_path or _DEFAULT_DATASET_CFG))
+    dataset_config = (
+        DatasetConfig(file_path=dataset_path)
+        if dataset_path
+        else DatasetConfig(file_path=str(_DEFAULT_PARQUET))
+    )
     constraints    = Constraints.from_json(str(constraints_path or _DEFAULT_CONSTRAINTS))
     out_dir        = Path(output_dir or _DEFAULT_OUTPUT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -274,14 +315,19 @@ def run_walk_forward(
 @mcp.tool()
 def get_recommendation(output_dir: str = "") -> dict:
     """
-    Read the latest backtest and walk-forward outputs and return a
-    structured risk verdict.
+    Analyse strategy outputs and return a verdict with qualitative reasoning.
+
+    Builds a structured analysis from the output files, then passes it to
+    Claude (claude-sonnet-4-6) with orchestrator_prompt.md as the system prompt
+    so the LLM reasons over regime distribution, param stability, seasonality,
+    and signal health — not just threshold checks.
+
+    Falls back to mechanical threshold logic if:
+      - anthropic package is not installed
+      - backtest_report.json is missing (walk-forward not yet run)
+      - Claude API call fails for any reason
 
     Call this after both run_backtest and run_walk_forward have completed.
-    Applies the full risk analysis and returns a conviction-weighted verdict:
-        STRONG_YES, WEAK_YES, NO_UNSTABLE, NO_WEAK_SIGNAL, NO_HIGH_RISK
-
-    Does NOT run new computation — purely reads existing output files.
 
     Args:
         output_dir: Directory where strategy outputs were written.
@@ -289,6 +335,7 @@ def get_recommendation(output_dir: str = "") -> dict:
     out_dir      = Path(output_dir or _DEFAULT_OUTPUT_DIR)
     summary_path = out_dir / "summary.json"
     wf_path      = out_dir / "walk_forward_report.json"
+    report_path  = out_dir / "backtest_report.json"
 
     log.info("=" * 60)
     log.info("TOOL: get_recommendation called")
@@ -296,11 +343,94 @@ def get_recommendation(output_dir: str = "") -> dict:
 
     if not summary_path.exists():
         log.warning("No summary.json found — run_backtest must be called first")
-        return {
-            "status":  "error",
-            "message": "No summary.json found. Run run_backtest first.",
-        }
+        return {"status": "error", "message": "No summary.json found. Run run_backtest first."}
 
+    # ------------------------------------------------------------------
+    # LLM path — requires all three output files + anthropic installed
+    # ------------------------------------------------------------------
+    if _HAS_NCSA and wf_path.exists() and report_path.exists():
+        analysis = _build_analysis(out_dir)
+
+        log.info("  Param stability  : %s (%.1f%%)",
+                 analysis["param_stability"]["interpretation"],
+                 analysis["param_stability"]["stability_score_pct"])
+        log.info("  Best quarter     : %s", analysis["seasonality"]["best_quarter"])
+        log.info("  OOS trend        : %s", analysis["patterns"]["oos_trend"])
+        log.info("  Regimes          : %s", analysis["patterns"]["regime_distribution"])
+        log.info("Calling Claude for qualitative reasoning …")
+
+        user_message = (
+            "Here is the strategy analysis data. Reason over it using your instructions "
+            "and return your verdict as a JSON object with exactly these fields:\n\n"
+            "{\n"
+            '  "verdict": "one of: STRONG_YES, WEAK_YES, NO_UNSTABLE, NO_WEAK_SIGNAL, NO_HIGH_RISK",\n'
+            '  "one_line_reason": "the single biggest factor driving this verdict",\n'
+            '  "evidence": ["bullet 1", "bullet 2", "bullet 3"],\n'
+            '  "most_important_improvement": "one specific actionable change",\n'
+            '  "recommended_position_size_pct": 0.0\n'
+            "}\n\n"
+            "Return only valid JSON. No markdown fences.\n\n"
+            f"Strategy analysis:\n{json.dumps(analysis, indent=2, default=str)}"
+        )
+
+        llm_result = None
+        try:
+            response = requests.post(
+                _NCSA_URL,
+                json={
+                    "model":          _NCSA_MODEL,
+                    "messages": [
+                        {"role": "system", "content": _ORCHESTRATOR_PROMPT},
+                        {"role": "user",   "content": user_message},
+                    ],
+                    "api_key":        _NCSA_API_KEY,
+                    "course_name":    _NCSA_COURSE,
+                    "stream":         True,
+                    "temperature":    0.1,
+                    "retrieval_only": False,
+                },
+                timeout=120,
+                stream=True,
+            )
+            response.raise_for_status()
+            raw_text = _collect_stream(response)
+            llm_result = json.loads(raw_text)
+        except Exception as exc:
+            log.warning("NCSA API call failed (%s) — falling back to mechanical verdict", exc)
+
+        if llm_result:
+            log.info("-" * 60)
+            log.info("get_recommendation COMPLETE (llm)")
+            log.info("  Verdict      : %s", llm_result.get("verdict"))
+            log.info("  Reason       : %s", llm_result.get("one_line_reason", ""))
+            log.info("  Fix          : %s", llm_result.get("most_important_improvement", ""))
+            log.info("  Position sz  : %.0f%%",
+                     llm_result.get("recommended_position_size_pct", 0) * 100)
+            log.info("-" * 60)
+            return {
+                "status":                        "success",
+                "reasoning_source":              "llm",
+                "verdict":                       llm_result["verdict"],
+                "one_line_reason":               llm_result.get("one_line_reason"),
+                "evidence":                      llm_result.get("evidence", []),
+                "most_important_improvement":    llm_result.get("most_important_improvement"),
+                "recommended_position_size_pct": llm_result.get("recommended_position_size_pct", 0.0),
+                "analysis_summary": {
+                    "in_sample_sharpe":    analysis["overall"]["in_sample_sharpe"],
+                    "oos_sharpe":          analysis["overall"]["oos_sharpe"],
+                    "overfit_gap":         analysis["overall"]["overfit_gap"],
+                    "param_stability":     analysis["param_stability"]["interpretation"],
+                    "oos_trend":           analysis["patterns"]["oos_trend"],
+                    "regime_distribution": analysis["patterns"]["regime_distribution"],
+                    "signal_regularity":   analysis["signal_health"]["signal_firing_regularity"],
+                },
+                "strategy_spec_path":   str(out_dir / "strategy_spec.json"),
+                "backtest_report_path": str(out_dir / "backtest_report.json"),
+            }
+
+    # ------------------------------------------------------------------
+    # Mechanical fallback — hardcoded thresholds, no LLM
+    # ------------------------------------------------------------------
     summary = json.loads(summary_path.read_text())
     m       = summary["best_metrics"]
 
@@ -311,8 +441,6 @@ def get_recommendation(output_dir: str = "") -> dict:
     win_rate     = m.get("win_rate_pct", 0)
 
     issues = []
-
-    # Statistical validity
     if total_trades < 10:
         issues.append(f"Only {total_trades} trades — not statistically meaningful (need >= 10)")
     if total_trades < 20:
@@ -321,35 +449,28 @@ def get_recommendation(output_dir: str = "") -> dict:
         issues.append(f"Win rate {win_rate:.1f}% is suspiciously high — possible overfit")
     if sharpe > 4.0:
         issues.append(f"Sharpe {sharpe:.2f} is unrealistically high — likely overfit")
-
-    # Risk-return quality
     if drawdown > 10:
         issues.append(f"Max drawdown {drawdown:.1f}% exceeds hard limit of 10%")
     if cagr > 0 and drawdown > 0 and (cagr / drawdown) < 0.5:
         issues.append(f"CAGR/drawdown ratio {cagr/drawdown:.2f} is poor (need >= 0.5)")
 
-    # Walk-forward check
-    wf_verdict  = "NOT_RUN"
     overfit_gap = None
     oos_sharpe  = None
-
+    wf_verdict  = "NOT_RUN"
     if wf_path.exists():
         wf          = json.loads(wf_path.read_text())
         agg         = wf.get("aggregate", {})
         overfit_gap = agg.get("overfit_gap")
         oos_sharpe  = agg.get("stitched_oos_sharpe")
         if overfit_gap is not None and overfit_gap > 0.6:
-            issues.append(
-                f"Overfit gap {overfit_gap:.2f} is large — OOS performance not reliable"
-            )
+            issues.append(f"Overfit gap {overfit_gap:.2f} is large — OOS performance not reliable")
         wf_verdict = (
-            "TRUSTWORTHY"    if overfit_gap is not None and overfit_gap < 0.3 else
-            "BORDERLINE"     if overfit_gap is not None and overfit_gap < 0.6 else
-            "LIKELY_OVERFIT" if overfit_gap is not None else
+            "TRUSTWORTHY"        if overfit_gap is not None and overfit_gap < 0.3 else
+            "BORDERLINE"         if overfit_gap is not None and overfit_gap < 0.6 else
+            "LIKELY_OVERFIT"     if overfit_gap is not None else
             "NOT_RUN"
         )
 
-    # Verdict logic
     hard_fail = total_trades < 10 or drawdown > 10 or sharpe > 4.0
     if hard_fail:
         verdict = "NO_HIGH_RISK"
@@ -357,38 +478,29 @@ def get_recommendation(output_dir: str = "") -> dict:
         verdict = "NO_WEAK_SIGNAL"
     elif wf_verdict == "LIKELY_OVERFIT":
         verdict = "NO_UNSTABLE"
-    elif (
-        sharpe >= 1.2 and
-        drawdown <= 3.0 and
-        total_trades >= 20 and
-        not issues and
-        wf_verdict in ("TRUSTWORTHY", "NOT_RUN")
-    ):
+    elif (sharpe >= 1.2 and drawdown <= 3.0 and total_trades >= 20
+          and not issues and wf_verdict in ("TRUSTWORTHY", "NOT_RUN")):
         verdict = "STRONG_YES"
     else:
         verdict = "WEAK_YES"
 
     log.info("-" * 60)
-    log.info("get_recommendation COMPLETE")
-    log.info("  Verdict          : %s", verdict)
-    log.info("  IS Sharpe        : %.4f", sharpe)
-    log.info("  OOS Sharpe       : %s", f"{oos_sharpe:.4f}" if oos_sharpe else "N/A")
-    log.info("  Overfit Gap      : %s", f"{overfit_gap:.4f}" if overfit_gap else "N/A")
-    log.info("  Max Drawdown     : %.2f%%", drawdown)
-    log.info("  Position Size    : %.0f%%", (
-        10 if verdict == "STRONG_YES" else
-        5  if verdict == "WEAK_YES"   else 0
-    ))
+    log.info("get_recommendation COMPLETE (mechanical fallback)")
+    log.info("  Verdict      : %s", verdict)
+    log.info("  IS Sharpe    : %.4f", sharpe)
+    log.info("  OOS Sharpe   : %s", f"{oos_sharpe:.4f}" if oos_sharpe else "N/A")
+    log.info("  Overfit Gap  : %s", f"{overfit_gap:.4f}" if overfit_gap else "N/A")
+    log.info("  Max Drawdown : %.2f%%", drawdown)
     if issues:
-        log.info("  Issues:")
         for issue in issues:
             log.info("    - %s", issue)
     log.info("-" * 60)
 
     return {
-        "status":  "success",
-        "verdict": verdict,
-        "issues":  issues,
+        "status":                        "success",
+        "reasoning_source":              "mechanical_fallback",
+        "verdict":                       verdict,
+        "issues":                        issues,
         "metrics": {
             "in_sample_sharpe": sharpe,
             "oos_sharpe":       oos_sharpe,
@@ -398,14 +510,13 @@ def get_recommendation(output_dir: str = "") -> dict:
             "win_rate_pct":     win_rate,
             "total_trades":     total_trades,
         },
-        "walk_forward_verdict": wf_verdict,
-        "best_params":          summary.get("best_strategy_params"),
+        "walk_forward_verdict":          wf_verdict,
+        "best_params":                   summary.get("best_strategy_params"),
         "recommended_position_size_pct": (
             0.10 if verdict == "STRONG_YES" else
-            0.05 if verdict == "WEAK_YES"   else
-            0.0
+            0.05 if verdict == "WEAK_YES"   else 0.0
         ),
-        "strategy_spec_path": str(out_dir / "strategy_spec.json"),
+        "strategy_spec_path":   str(out_dir / "strategy_spec.json"),
         "backtest_report_path": str(out_dir / "backtest_report.json"),
     }
 
@@ -458,61 +569,25 @@ def get_overfitting_gap(output_dir: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Tool 5: analyze_strategy
+# Internal helper — called by get_recommendation, not exposed as a tool
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
-def analyze_strategy(output_dir: str = "") -> dict:
+def _build_analysis(out_dir: Path) -> dict:
     """
-    Deep structured analysis of the strategy for LLM reasoning.
+    Build the structured analysis payload used by get_recommendation.
 
-    Pulls together walk_forward_report.json, backtest_report.json, and
-    summary.json to produce a rich, compact payload that an LLM can reason
-    over directly — without hardcoded verdicts or thresholds.
-
-    Computes:
-      - Per-window IS vs OOS breakdown with market regime hints
-      - Parameter stability across windows (do the same params keep winning?)
-      - Seasonality analysis (which quarters/months perform best?)
-      - Signal health (trade frequency, avg PnL, win rate per period)
-      - Pattern detection (consecutive failures, improving/declining trend)
-      - Symbol-level breakdown (which symbols drove returns?)
-      - Key questions the LLM should reason over
-
-    Requires run_backtest and run_walk_forward to have been called first.
-
-    Args:
-        output_dir: Directory where strategy outputs were written.
+    Reads summary.json, walk_forward_report.json, backtest_report.json and
+    computes regime hints, param stability, seasonality, signal health, and
+    pattern detection. Assumes all three files exist (caller must verify).
     """
-    import statistics
-    from collections import defaultdict, Counter
+    summary = json.loads((out_dir / "summary.json").read_text())
+    wf      = json.loads((out_dir / "walk_forward_report.json").read_text())
+    report  = json.loads((out_dir / "backtest_report.json").read_text())
 
-    out_dir      = Path(output_dir or _DEFAULT_OUTPUT_DIR)
-    summary_path = out_dir / "summary.json"
-    wf_path      = out_dir / "walk_forward_report.json"
-    report_path  = out_dir / "backtest_report.json"
-
-    log.info("=" * 60)
-    log.info("TOOL: analyze_strategy called")
-    log.info("=" * 60)
-
-    # Validate required files exist
-    missing = [p for p in [summary_path, wf_path, report_path] if not p.exists()]
-    if missing:
-        return {
-            "status": "error",
-            "message": f"Missing required files: {[p.name for p in missing]}. "
-                       "Run run_backtest and run_walk_forward first.",
-        }
-
-    summary = json.loads(summary_path.read_text())
-    wf      = json.loads(wf_path.read_text())
-    report  = json.loads(report_path.read_text())
-
-    windows    = wf["windows"]
-    trade_log  = report["trade_log"]
-    agg        = wf["aggregate"]
-    best_params = summary["best_strategy_params"]
+    windows         = wf["windows"]
+    trade_log       = report["trade_log"]
+    agg             = wf["aggregate"]
+    best_params     = summary["best_strategy_params"]
     overall_metrics = summary["best_metrics"]
 
     # -----------------------------------------------------------------------
@@ -783,46 +858,25 @@ def analyze_strategy(output_dir: str = "") -> dict:
         "you would make to improve this strategy's OOS performance?",
     ]
 
-    # -----------------------------------------------------------------------
-    # Final payload
-    # -----------------------------------------------------------------------
-    log.info("-" * 60)
-    log.info("analyze_strategy COMPLETE")
-    log.info("  Param stability      : %s (%.1f%%)", param_stability["interpretation"], stability_pct)
-    log.info("  Best quarter         : %s (OOS Sharpe %.3f)", best_quarter, seasonality[best_quarter]["mean_oos_sharpe"])
-    log.info("  Worst quarter        : %s (OOS Sharpe %.3f)", worst_quarter, seasonality[worst_quarter]["mean_oos_sharpe"])
-    log.info("  OOS trend            : %s", trend_direction)
-    log.info("  Positive OOS windows : %d/%d", len(positive_windows), len(windows))
-    log.info("  Regime distribution  : %s", patterns["regime_distribution"])
-    log.info("  Signal regularity    : %s", signal_health["signal_firing_regularity"])
-    log.info("-" * 60)
-
     return {
-        "status": "success",
-
-        # Overall context
         "overall": {
-            "signal_column":     summary["signal_column"],
-            "best_params":       best_params,
-            "in_sample_sharpe":  overall_metrics["sharpe_ratio"],
-            "oos_sharpe":        round(agg["stitched_oos_sharpe"], 3),
-            "overfit_gap":       round(agg["overfit_gap"], 3),
-            "n_windows":         len(windows),
-            "dataset":           summary["dataset_file"],
+            "signal_column":    summary["signal_column"],
+            "best_params":      best_params,
+            "in_sample_sharpe": overall_metrics["sharpe_ratio"],
+            "oos_sharpe":       round(agg["stitched_oos_sharpe"], 3),
+            "overfit_gap":      round(agg["overfit_gap"], 3),
+            "n_windows":        len(windows),
+            "dataset":          summary["dataset_file"],
         },
-
-        # The 4 analysis dimensions
-        "window_by_window":  window_analysis,
-        "param_stability":   param_stability,
-        "seasonality":       {
-            "by_quarter":    seasonality,
-            "best_quarter":  best_quarter,
+        "window_by_window": window_analysis,
+        "param_stability":  param_stability,
+        "seasonality": {
+            "by_quarter":   seasonality,
+            "best_quarter": best_quarter,
             "worst_quarter": worst_quarter,
         },
-        "signal_health":     signal_health,
-        "patterns":          patterns,
-
-        # What the LLM should reason over
+        "signal_health":       signal_health,
+        "patterns":            patterns,
         "reasoning_questions": reasoning_prompts,
     }
 

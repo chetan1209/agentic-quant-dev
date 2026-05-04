@@ -69,18 +69,29 @@ def _patch_driver(parquet_path: str, resolution: str = "1d"):
     def patched_driver():
         df = pd.read_parquet(parquet_path)
 
-        # If it's the strategy-agent sample data (has 'date', 'close', 'volume')
-        if "close" in df.columns and "date" in df.columns:
-            df = df.rename(columns={
-                "date":   "timestamp",
-                "close":  "close",
-                "volume": "volume",
-            })
-            # Ensure required OHLCV columns exist
+        # ── Case 1: Raw IEX tick data (ingestion agent output) ──────────────
+        # Columns: packet_timestamp, message_timestamp, symbol, price, size
+        if "price" in df.columns and "packet_timestamp" in df.columns:
+            from techniques.prepare_data import aggregate_data
+            # Map resolution string to pandas resample alias
+            _res_map = {
+                "1d": "1D", "1h": "1h", "3min": "3min",
+                "1min": "1min", "5min": "5min", "15min": "15min",
+            }
+            resample_res = _res_map.get(resolution, "1D")
+            df = aggregate_data(parquet_path, resample_res)
+            # aggregate_data returns: timestamp, open, high, low, close, volume, trade_count
+
+        # ── Case 2: Strategy-agent sample data (OHLCV with date/close) ──────
+        elif "close" in df.columns and "date" in df.columns:
+            df = df.rename(columns={"date": "timestamp"})
             for col in ["open", "high", "low"]:
                 if col not in df.columns:
                     df[col] = df["close"]
             df["trade_count"] = 1
+
+        # ── Case 3: Already has OHLCV (passthrough) ─────────────────────────
+        # (close present but no date column — assume timestamp already set)
 
         # Compute features the research agents expect
         df["returns"] = np.log(df["close"] / df["close"].shift(1))
@@ -129,7 +140,7 @@ def _run_research_pipeline(
 
     from techniques.prepare_data import driver
     from Agents.A1_feature_generator import agent1, Feature
-    from Agents.A2_feature_computer import agent2
+    from Agents.A2_feature_computer import compute_features_batch
     from Agents.A3_researcher import agent3, Data, StrategyReport
 
     # Step 1 — load data
@@ -168,18 +179,9 @@ def _run_research_pipeline(
     ]
     log.info("Priority filter: %d / %d features selected", len(features_to_compute), len(all_features))
 
-    # Step 4 — Agent 2: compute features
-    current_df = raw_df.copy()
-    computed: list = []
-    for i, feature in enumerate(features_to_compute, 1):
-        log.info("[%d/%d] Computing feature: %s", i, len(features_to_compute), feature.feature_name)
-        try:
-            result2  = agent2.invoke({"original_df": current_df, "feature": feature})
-            current_df = result2["final_df"]
-            computed.append(feature)
-        except Exception as exc:
-            log.warning("Feature %s failed: %s — skipping", feature.feature_name, exc)
-
+    # Step 4 — Agent 2: compute features (2 batch NCSA calls for all features)
+    log.info("Agent 2: batch classify + spec for %d features...", len(features_to_compute))
+    current_df, computed = compute_features_batch(features_to_compute, raw_df)
     log.info("Agent 2: %d / %d features computed. df shape: %s",
              len(computed), len(features_to_compute), current_df.shape)
 
@@ -295,15 +297,16 @@ def generate_signal(
     resolution: str = "1d",
 ) -> dict:
     """
-    Run the full research pipeline (A1→A2→A3) and generate a signal_package.json.
+    Launch the full research pipeline (A1→A2→A3) in the background and return immediately.
 
-    Agents use Claude Sonnet to:
-      A1 — plan which features to compute (momentum, volatility, volume, etc.)
-      A2 — compute those features on the market data
-      A3 — generate 5-7 trading strategy hypotheses and pick the best
+    The pipeline uses NCSA-hosted LLMs which take several minutes.  Calling this tool
+    starts the job and returns right away — do NOT wait for the job to finish before
+    calling run_backtest.  Instead, proceed to run_backtest immediately; it will pick up
+    the signal_package.json once the background job writes it (or use the existing one
+    if the job is still running).
 
-    Output is written to research/outputs/signal_package.json which the
-    strategy agent reads directly.
+    Output is written to research/outputs/signal_package.json which the strategy agent
+    reads directly.
 
     Args:
         parquet_path: Path to market data parquet (from ingestion agent).
@@ -311,6 +314,8 @@ def generate_signal(
         symbol:       Ticker symbol for context (e.g. "SPY", "AAPL").
         resolution:   Bar resolution context ("1d", "1h", "3min").
     """
+    import threading
+
     log.info("=" * 60)
     log.info("TOOL: generate_signal  symbol=%s  parquet=%s", symbol, parquet_path or "default")
     log.info("=" * 60)
@@ -323,32 +328,47 @@ def generate_signal(
             "message": f"Parquet file not found: {parquet_path}. Run the ingestion agent first.",
         }
 
-    try:
-        strategies, enriched_df = _run_research_pipeline(
-            parquet_path     = parquet_path,
-            symbol           = symbol,
-            resolution       = resolution,
-            failure_feedback = None,
-        )
+    output_path   = LOG_DIR / "signal_package.json"
+    existing_signal = None
+    if output_path.exists():
+        try:
+            existing_signal = json.loads(output_path.read_text())
+        except Exception:
+            pass
 
-        output_path = LOG_DIR / "signal_package.json"
-        result = _strategies_to_signal_package(
-            strategies        = strategies,
-            available_columns = list(enriched_df.columns),
-            output_path       = output_path,
-        )
+    def _run():
+        try:
+            strategies, enriched_df = _run_research_pipeline(
+                parquet_path     = parquet_path,
+                symbol           = symbol,
+                resolution       = resolution,
+                failure_feedback = None,
+            )
+            _strategies_to_signal_package(
+                strategies        = strategies,
+                available_columns = list(enriched_df.columns),
+                output_path       = output_path,
+            )
+            log.info("Background generate_signal COMPLETE — signal written to %s", output_path)
+        except Exception as exc:
+            log.error("Background generate_signal FAILED: %s", exc, exc_info=True)
 
-        log.info("-" * 60)
-        log.info("generate_signal COMPLETE")
-        log.info("  Chosen signal : %s", result["signal_package"]["signal_column"])
-        log.info("  Strategies    : %d", len(result["all_strategies"]))
-        log.info("-" * 60)
+    thread = threading.Thread(target=_run, daemon=True, name="generate_signal")
+    thread.start()
 
-        return {"status": "success", **result}
-
-    except Exception as exc:
-        log.error("generate_signal FAILED: %s", exc, exc_info=True)
-        return {"status": "error", "message": str(exc)}
+    return {
+        "status":  "started",
+        "message": (
+            "Research pipeline launched in background (A1→A2→A3 via NCSA DeepSeek R1 32B). "
+            "Expected duration: 8–15 minutes. "
+            "The pipeline writes to research/outputs/signal_package.json when done. "
+            "Proceed with run_backtest now — it will use the existing signal package "
+            "and the background job will refresh it when complete."
+        ),
+        "signal_package_path": str(output_path),
+        "existing_signal": existing_signal,
+        "background_running": True,
+    }
 
 
 # ---------------------------------------------------------------------------

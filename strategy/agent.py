@@ -70,8 +70,8 @@ class StrategyBuilderAgent:
         True, ``mandate`` must be non-empty, and any Gemini failure or bad JSON
         raises ``RuntimeError`` instead of falling back to defaults.
     gemini_model : str, optional
-        Gemini model id; passed to ``LLMAdvisor``.  If ``None``, uses
-        ``GEMINI_MODEL`` env or the default ``gemini-2.0-flash``.
+        LLM model id passed to ``LLMAdvisor``. If ``None``, uses
+        ``NCSA_MODEL`` env or the default Llama 4 model.
     """
 
     DEFAULT_TEMPLATE = "threshold_momentum"
@@ -149,7 +149,7 @@ class StrategyBuilderAgent:
         """
         logger.info("=" * 60)
         logger.info("Strategy Builder Agent starting")
-        logger.info("Gemini model : %s", self._advisor.model)
+        logger.info("LLM model    : %s", self._advisor.model)
         logger.info("Template : %s", self.template_name)
         logger.info("Signal   : %s", signal_package.signal_column)
         logger.info("Dataset  : %s", dataset_config.file_path)
@@ -189,7 +189,7 @@ class StrategyBuilderAgent:
         # Step 4 — Generate parameter grid (optionally via LLM)
         logger.info("[3/6] Generating parameter grid …")
         if self.use_llm_search_space:
-            logger.info("Requesting search space from Gemini LLM …")
+            logger.info("Requesting search space from LLM …")
             llm_space = self._advisor.suggest_search_space(
                 signal_column=signal_package.signal_column,
                 signal_description=self.signal_description,

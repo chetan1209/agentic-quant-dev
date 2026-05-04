@@ -1,22 +1,35 @@
-from langgraph.graph import StateGraph, START, END
-from langchain_anthropic import ChatAnthropic
-import pandas as pd
-import numpy as np
-import json
-import io
+"""
+A3_researcher.py
+----------------
+Research agent: analyses the feature-enriched dataframe and generates
+intraday trading strategies.
+
+NCSA version: replaces ChatAnthropic with direct NCSA calls via ncsa_llm.
+Same 4-node LangGraph structure, same prompts, same Pydantic schemas.
+"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import contextlib
+import io
+import json
 import logging
-from typing import TypedDict, List, Literal
-from pydantic import BaseModel
+from typing import List, Literal, Optional, TypedDict
+
+import numpy as np
+import pandas as pd
 from dotenv import load_dotenv
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel
 
 from Agents.A1_feature_generator import Feature
 from Agents.prompts import (
-    agent3_plan_analyses_prompt,
     agent3_generate_code_prompt,
-    agent3_interpret_results_prompt,
     agent3_generate_strategies_prompt,
+    agent3_interpret_results_prompt,
+    agent3_plan_analyses_prompt,
 )
+from ncsa_llm import call_ncsa, ncsa_structured, parse_json
 
 load_dotenv()
 
@@ -26,10 +39,10 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 
-model = ChatAnthropic(model="claude-sonnet-4-6")
 
-
-# --- Supporting models ---
+# ---------------------------------------------------------------------------
+# Pydantic schemas (unchanged)
+# ---------------------------------------------------------------------------
 
 class Data(BaseModel):
     columns: List[str]
@@ -82,7 +95,9 @@ class StrategyReport(BaseModel):
     final_researcher_notes: str
 
 
-# --- State ---
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
 
 class MyState(TypedDict):
     symbol: str
@@ -95,47 +110,59 @@ class MyState(TypedDict):
     strategies: StrategyReport
 
 
-# --- Nodes ---
+# ---------------------------------------------------------------------------
+# Nodes
+# ---------------------------------------------------------------------------
 
 def plan_analyses(state: MyState) -> MyState:
-    logging.info("Node: plan_analyses — calling LLM...")
-    df = state['dataframe']
+    logging.info("Node: plan_analyses — calling NCSA...")
+    df       = state['dataframe']
     features = state['features']
-    data = state['data']
+    data     = state['data']
 
-    df_sample = df.head(10).to_string()
-    df_stats = df.describe().to_string()
-    df_dtypes = df.dtypes.to_string()
-
-    structured_model = model.with_structured_output(schema=AnalysisPlan)
     prompt = (
         f"{agent3_plan_analyses_prompt}\n\n"
         f"TIME STRUCTURE: {data.time_structure}\n\n"
-        f"AVAILABLE COLUMNS:\n{df_dtypes}\n\n"
-        f"DATA SAMPLE (first 10 rows):\n{df_sample}\n\n"
-        f"SUMMARY STATISTICS:\n{df_stats}\n\n"
+        f"AVAILABLE COLUMNS:\n{df.dtypes.to_string()}\n\n"
+        f"DATA SAMPLE (first 10 rows):\n{df.head(10).to_string()}\n\n"
+        f"SUMMARY STATISTICS:\n{df.describe().to_string()}\n\n"
         f"FEATURE CATALOG (JSON):\n"
         f"{json.dumps([f.model_dump() for f in features], indent=2)}"
     )
-    res = structured_model.invoke(prompt)
+
+    res = ncsa_structured(AnalysisPlan, prompt, context="A3-plan-analyses")
+
+    if res is None:
+        # Fallback: one generic analysis
+        res = AnalysisPlan(
+            tasks=[AnalysisTask(
+                analysis_name="basic_return_autocorrelation",
+                objective="Check if lagged returns predict next-period returns",
+                columns_needed=["returns"],
+                approach="Compute rolling autocorrelation of returns at lag 1 and 5",
+            )],
+            reasoning="Fallback — NCSA unavailable",
+        )
+
     state['analysis_plan'] = res.tasks
-    logging.info(f"Node: plan_analyses — done. {len(res.tasks)} analyses planned.")
+    logging.info("Node: plan_analyses — %d analyses planned.", len(res.tasks))
     return state
 
 
 def generate_and_execute_code(state: MyState) -> MyState:
     logging.info("Node: generate_and_execute_code — starting...")
-    df = state['dataframe'].copy()
-    tasks = state['analysis_plan']
+    df      = state['dataframe'].copy()
+    tasks   = state['analysis_plan']
     results = []
 
-    code_model = model.with_structured_output(schema=GeneratedCode)
-
     for task in tasks:
-        logging.info(f"  Generating code for: {task.analysis_name}")
+        logging.info("  Generating code for: %s", task.analysis_name)
 
         available_cols = [c for c in task.columns_needed if c in df.columns]
-        sample_str = df[available_cols].head(5).to_string() if available_cols else df.head(5).to_string()
+        sample_str = (
+            df[available_cols].head(5).to_string()
+            if available_cols else df.head(5).to_string()
+        )
 
         prompt = (
             f"{agent3_generate_code_prompt}\n\n"
@@ -147,94 +174,100 @@ def generate_and_execute_code(state: MyState) -> MyState:
             f"AVAILABLE COLUMNS IN df:\n{list(df.columns)}\n\n"
             f"DATA SAMPLE:\n{sample_str}"
         )
-        code_output = code_model.invoke(prompt)
-        code = code_output.code
 
+        code_res = ncsa_structured(GeneratedCode, prompt, context=f"A3-codegen-{task.analysis_name}")
+        if code_res is None:
+            results.append({"task_name": task.analysis_name, "status": "error",
+                            "error": "code generation failed", "output": None})
+            continue
+
+        code      = code_res.code
         namespace = {"df": df.copy(), "pd": pd, "np": np}
         stdout_capture = io.StringIO()
         try:
             with contextlib.redirect_stdout(stdout_capture):
-                exec(code, namespace)
-            captured = stdout_capture.getvalue()
-            result_var = namespace.get("result", None)
+                exec(code, namespace)  # noqa: S102
+            captured   = stdout_capture.getvalue()
+            result_var = namespace.get("result")
+            output = captured
             if result_var is not None:
-                try:
-                    result_str = str(result_var)
-                except Exception:
-                    result_str = "[result variable could not be serialized]"
-                output = captured + "\nresult variable:\n" + result_str
-            else:
-                output = captured if captured else "[no output produced]"
-
-            results.append({
-                "task_name": task.analysis_name,
-                "status": "success",
-                "output": output,
-            })
-            logging.info(f"  {task.analysis_name} — success")
-
-        except Exception as e:
-            results.append({
-                "task_name": task.analysis_name,
-                "status": "error",
-                "error": str(e),
-                "output": None,
-            })
-            logging.info(f"  {task.analysis_name} — error: {e}")
+                output += "\nresult variable:\n" + str(result_var)
+            if not output.strip():
+                output = "[no output produced]"
+            results.append({"task_name": task.analysis_name, "status": "success", "output": output})
+            logging.info("  %s — success", task.analysis_name)
+        except Exception as exc:
+            results.append({"task_name": task.analysis_name, "status": "error",
+                            "error": str(exc), "output": None})
+            logging.info("  %s — error: %s", task.analysis_name, exc)
 
     state['execution_results'] = results
-    logging.info("Node: generate_and_execute_code — done.")
+    logging.info("Node: generate_and_execute_code — done. %d tasks run.", len(results))
     return state
 
 
 def interpret_results(state: MyState) -> MyState:
-    logging.info("Node: interpret_results — calling LLM...")
+    logging.info("Node: interpret_results — calling NCSA...")
     execution_results = state['execution_results']
-    features = state['features']
+    features          = state['features']
 
-    feature_names = [f.feature_name for f in features]
-    results_str = json.dumps(execution_results, indent=2)
-
-    structured_model = model.with_structured_output(schema=InterpretedResults)
     prompt = (
         f"{agent3_interpret_results_prompt}\n\n"
-        f"AVAILABLE FEATURES: {feature_names}\n\n"
-        f"EXECUTION RESULTS:\n{results_str}"
+        f"AVAILABLE FEATURES: {[f.feature_name for f in features]}\n\n"
+        f"EXECUTION RESULTS:\n{json.dumps(execution_results, indent=2)}"
     )
-    res = structured_model.invoke(prompt)
+
+    res = ncsa_structured(InterpretedResults, prompt, context="A3-interpret")
+
+    if res is None:
+        res = InterpretedResults(
+            insights=[],
+            overall_market_characterization="Could not interpret results — NCSA unavailable.",
+        )
+
     state['insights'] = res
-    logging.info(f"Node: interpret_results — done. {len(res.insights)} insights extracted.")
+    logging.info("Node: interpret_results — %d insights extracted.", len(res.insights))
     return state
 
 
 def generate_strategies(state: MyState) -> MyState:
-    logging.info("Node: generate_strategies — calling LLM...")
+    logging.info("Node: generate_strategies — calling NCSA...")
     insights = state['insights']
 
-    structured_model = model.with_structured_output(schema=StrategyReport)
     prompt = (
         f"{agent3_generate_strategies_prompt}\n\n"
         f"RESEARCH INSIGHTS:\n{json.dumps(insights.model_dump(), indent=2)}"
     )
-    res = structured_model.invoke(prompt)
+
+    res = ncsa_structured(StrategyReport, prompt, context="A3-strategies")
+
+    if res is None:
+        res = StrategyReport(
+            strategies=[],
+            rejected_ideas=[],
+            final_researcher_notes="Strategy generation failed — NCSA unavailable.",
+        )
+
     state['strategies'] = res
-    logging.info(f"Node: generate_strategies — done. {len(res.strategies)} strategies generated.")
+    logging.info("Node: generate_strategies — %d strategies generated.", len(res.strategies))
     return state
 
 
-# --- Graph ---
+# ---------------------------------------------------------------------------
+# Graph (structure unchanged)
+# ---------------------------------------------------------------------------
 
 graph = StateGraph(state_schema=MyState)
 
-graph.add_node("plan_analyses", plan_analyses)
+graph.add_node("plan_analyses",             plan_analyses)
 graph.add_node("generate_and_execute_code", generate_and_execute_code)
-graph.add_node("interpret_results", interpret_results)
-graph.add_node("generate_strategies", generate_strategies)
+graph.add_node("interpret_results",         interpret_results)
+graph.add_node("generate_strategies",       generate_strategies)
 
-graph.add_edge(START, "plan_analyses")
-graph.add_edge("plan_analyses", "generate_and_execute_code")
-graph.add_edge("generate_and_execute_code", "interpret_results")
-graph.add_edge("interpret_results", "generate_strategies")
-graph.add_edge("generate_strategies", END)
+graph.add_edge(START,                        "plan_analyses")
+graph.add_edge("plan_analyses",              "generate_and_execute_code")
+graph.add_edge("generate_and_execute_code",  "interpret_results")
+graph.add_edge("interpret_results",          "generate_strategies")
+graph.add_edge("generate_strategies",        END)
 
 agent3 = graph.compile()
