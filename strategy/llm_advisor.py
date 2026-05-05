@@ -3,8 +3,8 @@ llm_advisor.py
 --------------
 LLM-powered advisory layer for the Strategy Builder Agent.
 
-Uses the NCSA Illinois chat API (DeepSeek R1) to replace two hard-coded
-pipeline decisions with dynamic reasoning:
+Uses the NCSA Illinois chat API to replace two hard-coded pipeline decisions
+with dynamic reasoning:
 
 1. ``suggest_search_space`` – proposes candidate threshold values, holding
    periods, stop-loss, and take-profit levels based on the signal description.
@@ -14,14 +14,14 @@ pipeline decisions with dynamic reasoning:
    ``rank_strategies()`` as a sort key.
 
 Both methods fall back gracefully if:
-  - ``NCSA_API_KEY`` is not set in the environment, or
+  - ``NCSA_API_KEY`` (or ``NCSA_CHAT_API_KEY``) is not set, or
   - The LLM returns unparseable JSON (up to 1 retry).
 
-Set ``NCSA_API_KEY`` in the environment or in a ``.env`` file:
+Set in the environment or in a ``.env`` file:
 
-    NCSA_API_KEY=uc_06d70fe3b0ae46aa8068dd8297c2b447
+    NCSA_API_KEY=uc_6e8f4efaec474a62bd908aa58a0f7e8d
     NCSA_COURSE_NAME=IE-421_chetan
-    NCSA_MODEL=deepseek-r1:14b-qwen-distill-fp16
+    NCSA_MODEL=Qwen/Qwen2.5-VL-72B-Instruct
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -43,9 +45,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _NCSA_URL     = "https://chat.illinois.edu/api/chat-api/chat"
-_NCSA_MODEL   = "deepseek-r1:32b"
+_NCSA_MODEL   = "Qwen/Qwen2.5-VL-72B-Instruct"
 _NCSA_COURSE  = "IE-421_chetan"
 _TEMPERATURE  = 0.1
+_TIMEOUT      = 120   # seconds — fail fast to defaults if NCSA is slow
 
 # ---------------------------------------------------------------------------
 # Prompts (unchanged from before — same interface, different backend)
@@ -140,6 +143,36 @@ _DEFAULT_RANKING_WEIGHTS: Dict[str, float] = {
 # NCSA API client
 # ---------------------------------------------------------------------------
 
+def _extract_text(obj: Any) -> Optional[str]:
+    """Extract assistant text from a parsed NCSA JSON response."""
+    if not isinstance(obj, dict):
+        return None
+    # Illinois chat-api shape
+    top_msg = obj.get("message")
+    if isinstance(top_msg, str) and top_msg.strip():
+        return top_msg
+    # OpenAI-compatible shape
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        c0 = choices[0]
+        msg = c0.get("message")
+        if isinstance(msg, dict):
+            c = msg.get("content")
+            if isinstance(c, str) and c:
+                return c
+        delta = c0.get("delta")
+        if isinstance(delta, dict):
+            c = delta.get("content")
+            if isinstance(c, str) and c:
+                return c
+    # Generic fallbacks
+    for key in ("response", "text", "content", "answer", "output", "result"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return None
+
+
 def _call_ncsa(
     prompt: str,
     api_key: str,
@@ -148,17 +181,10 @@ def _call_ncsa(
     context: str,
 ) -> Optional[str]:
     """
-    Call the NCSA Illinois chat API and return the assistant's text response.
-
-    Handles both streaming (SSE) and non-streaming responses.
-    Returns None on any failure so callers can fall back to defaults.
+    Call the NCSA Illinois chat API (non-streaming) and return the assistant's
+    text response.  Returns None on any failure so callers can fall back to
+    hard-coded defaults.
     """
-    try:
-        import requests
-    except ImportError:
-        logger.warning("[%s] requests not installed. pip install requests", context)
-        return None
-
     payload = {
         "model":          model,
         "messages": [
@@ -174,36 +200,56 @@ def _call_ncsa(
         ],
         "api_key":        api_key,
         "course_name":    course_name,
-        "stream":         True,
+        "stream":         False,   # non-streaming → get one complete JSON response
         "temperature":    _TEMPERATURE,
         "retrieval_only": False,
     }
 
+    body = json.dumps(payload).encode("utf-8")
+    req  = urllib.request.Request(
+        _NCSA_URL,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
     try:
-        resp = requests.post(
-            _NCSA_URL,
-            headers={"Content-Type": "application/json"},
-            json=payload,
-            timeout=25,    # fail fast to defaults if NCSA is slow/overloaded
-        )
-        resp.raise_for_status()
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            raw_bytes = resp.read()
 
-        # The NCSA API returns a gzip-compressed plain-text body (not SSE JSON).
-        # Content is the full model response including any <think>…</think> block.
-        full_text = resp.text.strip()
-        if full_text:
-            logger.debug("[%s] NCSA response: %.200s", context, full_text)
-            return full_text
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
+        if not raw:
+            logger.warning("[%s] NCSA returned empty response body", context)
+            return None
 
-        logger.warning("[%s] NCSA response was empty", context)
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            # Some gateway configs return plain text — use it directly
+            logger.debug("[%s] Response not JSON, using as raw text", context)
+            return raw
+
+        if isinstance(obj, dict) and obj.get("error"):
+            logger.warning("[%s] NCSA error: %s", context, str(obj["error"])[:300])
+            return None
+
+        text = _extract_text(obj)
+        if text:
+            logger.debug("[%s] NCSA response: %.200s", context, text[:200])
+            return text
+
+        # Return raw so _parse_json can search for JSON inside it
+        return raw
+
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        logger.warning("[%s] NCSA HTTP %s: %s", context, exc.code, err_body[:300])
         return None
-
-    except requests.exceptions.Timeout:
-        logger.warning("[%s] NCSA API request timed out after 180s", context)
+    except urllib.error.URLError as exc:
+        logger.warning("[%s] NCSA request failed: %s", context, str(exc)[:200])
         return None
-    except requests.exceptions.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else "?"
-        logger.warning("[%s] NCSA API HTTP %s: %s", context, status, str(exc)[:200])
+    except TimeoutError:
+        logger.warning("[%s] NCSA timed out after %ds", context, _TIMEOUT)
         return None
     except Exception as exc:
         logger.warning("[%s] NCSA API call failed: %s", context, str(exc)[:200])
@@ -261,7 +307,11 @@ class LLMAdvisor:
         api_key: Optional[str] = None,    # kept for backward compat, ignored
         model:   Optional[str] = None,
     ) -> None:
-        self._api_key    = os.environ.get("NCSA_API_KEY", "").strip()
+        # Accept both env var names
+        self._api_key    = (
+            os.environ.get("NCSA_API_KEY", "").strip()
+            or os.environ.get("NCSA_CHAT_API_KEY", "").strip()
+        )
         self._model      = (
             model or
             os.environ.get("NCSA_MODEL", "").strip() or

@@ -180,6 +180,7 @@ class StrategyBuilderAgent:
         df = load_dataset(
             dataset_config,
             required_columns=[signal_package.signal_column],
+            signal_formula=signal_package.signal_formula,
         )
 
         # Step 3 — Select template

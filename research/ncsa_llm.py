@@ -4,15 +4,24 @@ ncsa_llm.py
 Shared NCSA Illinois LLM client for the research pipeline.
 
 Replaces langchain_anthropic in A1, A2, A3 — no Anthropic API key needed.
-The NCSA API returns a gzip-compressed plain-text response (not SSE JSON).
-<think>...</think> blocks from reasoning models are stripped before parsing.
+
+The NCSA API returns JSON: {"message": "...", "contexts": [...]}
+We use stream=False so we get one complete JSON response we can parse.
+<think>...</think> blocks from reasoning models are stripped before JSON parsing.
+
+Environment variables (any of these names work for the API key):
+  NCSA_API_KEY          - preferred
+  NCSA_CHAT_API_KEY     - fallback (matches test_ncsa_chat_api.py naming)
+  NCSA_MODEL            - model id (default: Qwen/Qwen2.5-VL-72B-Instruct)
+  NCSA_COURSE_NAME      - course name (default: IE-421_chetan)
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
-import requests
+import urllib.error
+import urllib.request
 from typing import Any, Optional, Type
 
 from pydantic import BaseModel
@@ -26,6 +35,9 @@ _SYSTEM = (
     "When asked to return JSON, return ONLY valid JSON — "
     "no markdown fences, no preamble, no explanation outside the JSON."
 )
+_DEFAULT_MODEL  = "Qwen/Qwen2.5-VL-72B-Instruct"
+_DEFAULT_COURSE = "IE-421_chetan"
+_TIMEOUT        = 300   # seconds — matches test_ncsa_chat_api.py
 
 
 # ---------------------------------------------------------------------------
@@ -33,25 +45,75 @@ _SYSTEM = (
 # ---------------------------------------------------------------------------
 
 def _creds() -> dict:
+    # Support both env var names
+    api_key = (
+        os.environ.get("NCSA_API_KEY", "").strip()
+        or os.environ.get("NCSA_CHAT_API_KEY", "").strip()
+    )
     return {
-        "api_key":     os.environ.get("NCSA_API_KEY", ""),
-        "model":       os.environ.get("NCSA_MODEL", "deepseek-r1:32b"),
-        "course_name": os.environ.get("NCSA_COURSE_NAME", "IE-421_chetan"),
+        "api_key":     api_key,
+        "model":       os.environ.get("NCSA_MODEL", "").strip() or _DEFAULT_MODEL,
+        "course_name": os.environ.get("NCSA_COURSE_NAME", "").strip() or _DEFAULT_COURSE,
     }
 
 
 # ---------------------------------------------------------------------------
-# Raw API caller
+# Response extractor — matches test_ncsa_chat_api.py `_extract_text_from_obj`
+# ---------------------------------------------------------------------------
+
+def _extract_text(obj: Any) -> Optional[str]:
+    """Best-effort extract assistant text from a parsed JSON response object."""
+    if not isinstance(obj, dict):
+        return None
+
+    # Illinois chat-api shape: {"message": "...", "contexts": [...]}
+    top_msg = obj.get("message")
+    if isinstance(top_msg, str) and top_msg.strip():
+        return top_msg
+
+    # OpenAI-compatible shape
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        c0 = choices[0]
+        msg = c0.get("message")
+        if isinstance(msg, dict):
+            c = msg.get("content")
+            if isinstance(c, str) and c:
+                return c
+        delta = c0.get("delta")
+        if isinstance(delta, dict):
+            c = delta.get("content")
+            if isinstance(c, str) and c:
+                return c
+
+    # Generic fallback keys
+    for key in ("response", "text", "content", "answer", "output", "result"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+
+    # Nested message dict
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        c = msg.get("content")
+        if isinstance(c, str) and c:
+            return c
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Raw API caller — urllib only (no requests dependency)
 # ---------------------------------------------------------------------------
 
 def call_ncsa(prompt: str, context: str = "") -> Optional[str]:
     """
-    Call the NCSA chat API and return the model's full text response.
-    Returns None on any failure.
+    Call the NCSA chat API (non-streaming) and return the model's full text response.
+    Returns None on any failure so callers can fall back to defaults.
     """
     c = _creds()
     if not c["api_key"]:
-        log.warning("[%s] NCSA_API_KEY not set — skipping LLM call", context)
+        log.warning("[%s] NCSA_API_KEY (or NCSA_CHAT_API_KEY) not set — skipping LLM call", context)
         return None
 
     payload = {
@@ -62,32 +124,58 @@ def call_ncsa(prompt: str, context: str = "") -> Optional[str]:
         ],
         "api_key":        c["api_key"],
         "course_name":    c["course_name"],
-        "stream":         True,
+        "stream":         False,   # non-streaming: get one complete JSON response
         "temperature":    0.1,
         "retrieval_only": False,
     }
 
+    body = json.dumps(payload).encode("utf-8")
+    req  = urllib.request.Request(
+        _URL,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
     try:
-        resp = requests.post(
-            _URL,
-            headers={"Content-Type": "application/json"},
-            json=payload,
-            timeout=180,
-        )
-        resp.raise_for_status()
-        text = resp.text.strip()
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            raw_bytes = resp.read()
+
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
+        if not raw:
+            log.warning("[%s] NCSA returned empty response body", context)
+            return None
+
+        # Parse the outer JSON envelope
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            # Some gateway configs return plain text — use it directly
+            log.debug("[%s] Response was not JSON, using as raw text", context)
+            return raw
+
+        if isinstance(obj, dict) and obj.get("error"):
+            log.warning("[%s] NCSA error: %s", context, str(obj["error"])[:300])
+            return None
+
+        text = _extract_text(obj)
         if text:
             log.debug("[%s] NCSA response (first 300 chars): %s", context, text[:300])
             return text
-        log.warning("[%s] NCSA returned empty response", context)
-        return None
 
-    except requests.exceptions.Timeout:
-        log.warning("[%s] NCSA timed out after 180 s", context)
+        # Last resort: return the raw body so parse_json can try to find JSON in it
+        log.warning("[%s] Could not extract text from response, returning raw JSON", context)
+        return raw
+
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        log.warning("[%s] NCSA HTTP %s: %s", context, exc.code, err_body[:300])
         return None
-    except requests.exceptions.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else "?"
-        log.warning("[%s] NCSA HTTP %s: %s", context, status, str(exc)[:200])
+    except urllib.error.URLError as exc:
+        log.warning("[%s] NCSA request failed: %s", context, str(exc)[:200])
+        return None
+    except TimeoutError:
+        log.warning("[%s] NCSA timed out after %ds", context, _TIMEOUT)
         return None
     except Exception as exc:
         log.warning("[%s] NCSA call failed: %s", context, str(exc)[:200])
@@ -105,7 +193,7 @@ def parse_json(text: str, context: str = "") -> Optional[Any]:
     """
     cleaned = text.strip()
 
-    # Strip reasoning block
+    # Strip reasoning block (DeepSeek R1 style)
     if "<think>" in cleaned:
         end = cleaned.rfind("</think>")
         if end != -1:

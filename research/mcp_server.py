@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,6 +47,9 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("research-mcp")
+
+# Shared state for background refine_signal calls
+_REFINE_STATE: dict = {"status": "idle", "result": None}
 
 mcp = FastMCP("research-agent")
 
@@ -209,13 +214,34 @@ def _strategies_to_signal_package(
     Convert a StrategyReport into a signal_package.json the strategy agent can use.
     Picks the highest-priority strategy and maps it to an available column.
     """
+    # Formulas for every known signal column.
+    # Each formula is a Python snippet where `df` is the OHLCV DataFrame and
+    # the result is assigned to df[signal_column].  The strategy agent will
+    # exec() this if the column is missing from the parquet.
+    SIGNAL_FORMULAS: dict = {
+        "momentum_5d":        "df['momentum_5d'] = df.groupby('symbol')['close'].pct_change(5)",
+        "momentum_10d":       "df['momentum_10d'] = df.groupby('symbol')['close'].pct_change(10)",
+        "momentum_20d":       "df['momentum_20d'] = df.groupby('symbol')['close'].pct_change(20)",
+        "returns":            "df['returns'] = df.groupby('symbol')['close'].pct_change()",
+        "volatility":         "df['volatility'] = df.groupby('symbol')['close'].transform(lambda x: x.pct_change().rolling(5).std())",
+        "realized_vol":       "df['realized_vol'] = df.groupby('symbol')['close'].transform(lambda x: x.pct_change().rolling(10).std())",
+        "volume_imbalance":   "df['volume_imbalance'] = df.groupby('symbol')['volume'].transform(lambda x: (x - x.rolling(5).mean()) / (x.rolling(5).std() + 1e-9))",
+        "price_impact":       "df['price_impact'] = df.groupby('symbol').apply(lambda g: g['close'].pct_change().abs() / (g['volume'] + 1)).reset_index(level=0, drop=True)",
+        "trade_intensity":    "df['trade_intensity'] = df.groupby('symbol')['volume'].transform(lambda x: x / x.rolling(20).mean())",
+        "signed_volume":      "df['signed_volume'] = df['volume'] * df.groupby('symbol')['close'].transform(lambda x: x.pct_change().apply(lambda r: 1 if r > 0 else -1))",
+        "rsi_14":             "delta = df.groupby('symbol')['close'].transform(lambda x: x.diff()); gain = delta.clip(lower=0).rolling(14).mean(); loss = (-delta.clip(upper=0)).rolling(14).mean(); df['rsi_14'] = 100 - (100 / (1 + gain / loss))",
+        "macd":               "ema12 = df.groupby('symbol')['close'].transform(lambda x: x.ewm(span=12).mean()); ema26 = df.groupby('symbol')['close'].transform(lambda x: x.ewm(span=26).mean()); df['macd'] = ema12 - ema26",
+    }
+
     # Map strategy keywords → available signal columns
     keyword_map = {
-        "momentum":     ["momentum_5d", "momentum_10d", "momentum_20d", "returns"],
-        "mean_reversion": ["momentum_5d", "returns"],   # reversed thresholds
-        "volatility":   ["volatility", "realized_vol"],
-        "volume":       ["volume_imbalance", "signed_volume", "trade_intensity"],
+        "momentum":       ["momentum_5d", "momentum_10d", "momentum_20d", "returns"],
+        "mean_reversion": ["momentum_5d", "returns"],
+        "volatility":     ["volatility", "realized_vol"],
+        "volume":         ["volume_imbalance", "signed_volume", "trade_intensity"],
         "microstructure": ["volume_imbalance", "price_impact", "trade_intensity"],
+        "rsi":            ["rsi_14"],
+        "macd":           ["macd"],
     }
 
     # Sort strategies by priority
@@ -253,6 +279,7 @@ def _strategies_to_signal_package(
 
     signal_package = {
         "signal_column":          chosen_column,
+        "signal_formula":         SIGNAL_FORMULAS.get(chosen_column),
         "entry_threshold_values": [0.005, 0.01, 0.02, 0.03],
         "exit_threshold_values":  [0.0, 0.005, 0.01],
         "holding_period_values":  [5, 10, 20],
@@ -359,7 +386,7 @@ def generate_signal(
     return {
         "status":  "started",
         "message": (
-            "Research pipeline launched in background (A1→A2→A3 via NCSA DeepSeek R1 32B). "
+            f"Research pipeline launched in background (A1→A2→A3 via NCSA {os.environ.get('NCSA_MODEL', 'Qwen/Qwen2.5-VL-72B-Instruct')}). "
             "Expected duration: 8–15 minutes. "
             "The pipeline writes to research/outputs/signal_package.json when done. "
             "Proceed with run_backtest now — it will use the existing signal package "
@@ -372,8 +399,58 @@ def generate_signal(
 
 
 # ---------------------------------------------------------------------------
-# Tool 2: refine_signal
+# Tool 2: refine_signal  (non-blocking — runs in a background thread)
 # ---------------------------------------------------------------------------
+
+def _refine_background(
+    failure_feedback: dict,
+    parquet_path: str,
+    symbol: str,
+    attempt_number: int,
+) -> None:
+    """Background worker for refine_signal."""
+    _REFINE_STATE["status"] = "running"
+    _REFINE_STATE["result"] = None
+    try:
+        strategies, enriched_df = _run_research_pipeline(
+            parquet_path     = parquet_path,
+            symbol           = symbol,
+            resolution       = "1d",
+            failure_feedback = failure_feedback,
+        )
+
+        output_path = LOG_DIR / f"signal_package_attempt{attempt_number}.json"
+        result = _strategies_to_signal_package(
+            strategies        = strategies,
+            available_columns = list(enriched_df.columns),
+            output_path       = output_path,
+        )
+
+        # Also overwrite the main signal_package.json so strategy agent picks it up
+        main_output = LOG_DIR / "signal_package.json"
+        main_output.write_text(json.dumps(result["signal_package"], indent=2))
+
+        log.info("-" * 60)
+        log.info("refine_signal COMPLETE (attempt %d)  new signal: %s",
+                 attempt_number, result["signal_package"]["signal_column"])
+        log.info("-" * 60)
+
+        _REFINE_STATE["result"] = {
+            "status":         "success",
+            "attempt_number": attempt_number,
+            **result,
+        }
+        _REFINE_STATE["status"] = "done"
+
+    except Exception as exc:
+        log.error("refine_signal FAILED (attempt %d): %s", attempt_number, exc, exc_info=True)
+        _REFINE_STATE["result"] = {
+            "status":         "error",
+            "message":        str(exc),
+            "attempt_number": attempt_number,
+        }
+        _REFINE_STATE["status"] = "error"
+
 
 @mcp.tool()
 def refine_signal(
@@ -387,10 +464,11 @@ def refine_signal(
     symbol: str = "SPY",
 ) -> dict:
     """
-    Re-run the research pipeline with feedback from the strategy agent.
+    Re-run the research pipeline with feedback from the strategy agent — non-blocking.
 
-    Called when strategy returns NO_UNSTABLE, NO_WEAK_SIGNAL, or NO_HIGH_RISK.
-    Passes the failure context to the LLM agents so they try a different signal type.
+    Launches the full A1→A2→A3 pipeline in a background thread with failure context
+    so the LLM agents try a different signal type.  Returns immediately.
+    Call get_refine_result to check progress and retrieve the new signal_package.
 
     Args:
         failure_verdict:      Verdict from get_recommendation (e.g. "NO_UNSTABLE").
@@ -403,7 +481,8 @@ def refine_signal(
         symbol:               Ticker symbol.
     """
     log.info("=" * 60)
-    log.info("TOOL: refine_signal  attempt=%d  verdict=%s", attempt_number, failure_verdict)
+    log.info("TOOL: refine_signal  attempt=%d  verdict=%s  (background)",
+             attempt_number, failure_verdict)
     log.info("  Previous signal : %s", signal_column)
     log.info("  Failure summary : %s", failure_summary)
     log.info("=" * 60)
@@ -423,47 +502,63 @@ def refine_signal(
         regime_dist = {}
 
     failure_feedback = {
-        "verdict":            failure_verdict,
-        "failure_summary":    failure_summary,
-        "signal_column":      signal_column,
+        "verdict":             failure_verdict,
+        "failure_summary":     failure_summary,
+        "signal_column":       signal_column,
         "regime_distribution": regime_dist,
-        "param_stability":    param_stability,
-        "attempt_number":     attempt_number,
+        "param_stability":     param_stability,
+        "attempt_number":      attempt_number,
     }
 
-    try:
-        strategies, enriched_df = _run_research_pipeline(
-            parquet_path     = parquet_path,
-            symbol           = symbol,
-            resolution       = "1d",
-            failure_feedback = failure_feedback,
-        )
+    _REFINE_STATE["status"] = "starting"
+    thread = threading.Thread(
+        target  = _refine_background,
+        args    = (failure_feedback, parquet_path, symbol, attempt_number),
+        daemon  = True,
+        name    = f"refine_signal_attempt{attempt_number}",
+    )
+    thread.start()
 
-        output_path = LOG_DIR / f"signal_package_attempt{attempt_number}.json"
-        result = _strategies_to_signal_package(
-            strategies        = strategies,
-            available_columns = list(enriched_df.columns),
-            output_path       = output_path,
-        )
+    return {
+        "status":  "started",
+        "message": (
+            f"Research refinement pipeline launched in background (attempt {attempt_number}). "
+            f"Runs A1→A2→A3 via NCSA {os.environ.get('NCSA_MODEL', 'Qwen/Qwen2.5-VL-72B-Instruct')}. "
+            "Expected duration: 8–15 minutes. "
+            "Call get_refine_result to check progress and retrieve the new signal package."
+        ),
+        "attempt_number":    attempt_number,
+        "signal_package_path": str(LOG_DIR / "signal_package.json"),
+        "background_running": True,
+    }
 
-        # Also overwrite the main signal_package.json
-        main_output = LOG_DIR / "signal_package.json"
-        main_output.write_text(json.dumps(result["signal_package"], indent=2))
 
-        log.info("-" * 60)
-        log.info("refine_signal COMPLETE (attempt %d)", attempt_number)
-        log.info("  New signal : %s", result["signal_package"]["signal_column"])
-        log.info("-" * 60)
+@mcp.tool()
+def get_refine_result() -> dict:
+    """
+    Check the status of the background refine_signal job and retrieve the result.
 
+    Returns current status (starting / running / done / error / idle) and,
+    when done, the full result including the new signal_package.
+    Call this after refine_signal — poll every 60–120s until status is 'done'.
+    """
+    status = _REFINE_STATE.get("status", "idle")
+    result = _REFINE_STATE.get("result")
+
+    if status == "idle":
+        return {"status": "idle", "message": "No refine_signal job has been started yet."}
+    if status in ("starting", "running"):
         return {
-            "status":         "success",
-            "attempt_number": attempt_number,
-            **result,
+            "status":  "running",
+            "message": "Refinement pipeline is still running — try again in 120 seconds.",
         }
-
-    except Exception as exc:
-        log.error("refine_signal FAILED (attempt %d): %s", attempt_number, exc, exc_info=True)
-        return {"status": "error", "message": str(exc), "attempt_number": attempt_number}
+    if status == "error":
+        return {
+            "status": "error",
+            "error":  (result or {}).get("message", "unknown error"),
+        }
+    # done
+    return {"status": "done", **(result or {})}
 
 
 # ---------------------------------------------------------------------------

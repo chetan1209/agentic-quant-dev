@@ -420,7 +420,7 @@ def get_position_health(symbol: str) -> dict:
             f"({pct_to_stop:.2f}% buffer). Is the position at risk of hitting the stop?",
 
             f"The signal ({signal_column}) was {entry_signal_value:.4f} at entry and is now "
-            f"{current_signal:.4f if current_signal else 'unknown'}. "
+            f"{f'{current_signal:.4f}' if current_signal else 'unknown'}. "
             "Has the signal that justified entry reversed or degraded?",
 
             f"Position has been held for {days_held:.1f} of {holding_period_days} max days. "

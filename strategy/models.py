@@ -51,6 +51,7 @@ class SignalPackage:
     holding_period_values: List[int]
     stop_loss_values: List[Optional[float]] = field(default_factory=lambda: [None])
     take_profit_values: List[Optional[float]] = field(default_factory=lambda: [None])
+    signal_formula: Optional[str] = None   # Python snippet; assigns df[signal_column]
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SignalPackage":
@@ -62,6 +63,7 @@ class SignalPackage:
             holding_period_values=data["holding_period_values"],
             stop_loss_values=data.get("stop_loss_values", [None]),
             take_profit_values=data.get("take_profit_values", [None]),
+            signal_formula=data.get("signal_formula"),
         )
 
     @classmethod
