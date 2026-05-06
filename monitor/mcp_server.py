@@ -33,7 +33,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import sys
+import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -62,6 +65,186 @@ logging.basicConfig(
 log = logging.getLogger("monitor-mcp")
 
 mcp = FastMCP("monitor-agent")
+
+# ---------------------------------------------------------------------------
+# NCSA LLM config (same as strategy agent)
+# ---------------------------------------------------------------------------
+_NCSA_URL     = "https://chat.illinois.edu/api/chat-api/chat"
+_NCSA_API_KEY = (
+    os.environ.get("NCSA_API_KEY", "").strip()
+    or os.environ.get("NCSA_CHAT_API_KEY", "").strip()
+)
+_NCSA_MODEL   = os.environ.get("NCSA_MODEL", "").strip() or "Qwen/Qwen2.5-VL-72B-Instruct"
+_NCSA_COURSE  = os.environ.get("NCSA_COURSE_NAME", "IE-421_chetan").strip()
+_HAS_NCSA     = bool(_NCSA_API_KEY)
+
+if not _HAS_NCSA:
+    log.warning("NCSA_API_KEY not set — data spec derivation will use fallback defaults")
+
+
+def _call_ncsa(system_prompt: str, user_message: str) -> str:
+    """Call the NCSA chat API (non-streaming) and return the assistant text."""
+    payload = {
+        "model":          _NCSA_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user",   "content": user_message},
+        ],
+        "api_key":        _NCSA_API_KEY,
+        "course_name":    _NCSA_COURSE,
+        "stream":         False,
+        "temperature":    0.1,
+        "retrieval_only": False,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req  = urllib.request.Request(
+        _NCSA_URL,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+
+    if not raw:
+        raise ValueError("NCSA returned empty response body")
+
+    obj = json.loads(raw)
+    if isinstance(obj, dict) and obj.get("error"):
+        raise ValueError(f"NCSA error: {obj['error']}")
+
+    text = None
+    if isinstance(obj, dict):
+        text = obj.get("message")
+        if not text:
+            choices = obj.get("choices", [])
+            if choices:
+                text = (choices[0].get("message") or {}).get("content")
+        if not text:
+            for key in ("response", "text", "content", "answer", "output"):
+                text = obj.get(key)
+                if text:
+                    break
+    if not text:
+        raise ValueError(f"Could not extract text from NCSA response: {raw[:200]}")
+    return text.strip()
+
+
+_DATA_SPEC_SYSTEM_PROMPT = """\
+You are a quantitative trading system architect. Given a Python signal formula,
+determine exactly what IBKR historical data is needed to recompute it live.
+Return ONLY a valid JSON object with no explanation or markdown.
+
+Required fields:
+{
+  "bar_type":      "TRADES" | "MIDPOINT" | "BID_ASK",
+  "bar_size":      "1 day" | "1 hour" | "5 mins" | "1 min",
+  "lookback_bars": <int>,
+  "ibkr_duration": "<N> D" | "<N> W" | "<N> M",
+  "required_cols": ["close", ...],
+  "warmup_note":   "<brief explanation>"
+}
+
+Rules:
+- lookback_bars must include enough warmup for rolling/EMA ops to stabilise
+  (RSI-14 → 40 bars, EMA-26 → 60 bars, regime-filtered → add 200 extra bars)
+- ibkr_duration must cover lookback_bars at the chosen bar_size
+- required_cols lists every DataFrame column the formula reads
+  (close, volume, high, low, trade_count, etc.)
+- If formula contains "_regime_filtered" or "regime", set lookback_bars >= 250
+"""
+
+
+def _derive_data_spec(formula: str, signal_column: str) -> dict:
+    """
+    Ask the NCSA LLM to read the signal formula and return the IBKR
+    historical data request spec needed to recompute it live.
+
+    Called once when start_monitor is invoked.  Result is stored in
+    monitor_state.json and reused on every get_position_health poll.
+    """
+    _DEFAULT_SPEC = {
+        "bar_type":      "TRADES",
+        "bar_size":      "1 day",
+        "lookback_bars": 60,
+        "ibkr_duration": "90 D",
+        "required_cols": ["close"],
+        "warmup_note":   "Default fallback — NCSA unavailable or formula parse failed",
+    }
+
+    if not _HAS_NCSA or not formula:
+        log.info("_derive_data_spec: using fallback defaults (no NCSA key or formula)")
+        return _DEFAULT_SPEC
+
+    user_message = (
+        f"Signal column: {signal_column}\n\n"
+        f"Formula:\n{formula}\n\n"
+        "What IBKR historical data request do I need to recompute this signal live?\n"
+        "Return only the JSON spec."
+    )
+
+    try:
+        raw = _call_ncsa(_DATA_SPEC_SYSTEM_PROMPT, user_message)
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            raise ValueError("No JSON object found in LLM response")
+        spec = json.loads(match.group())
+        # Validate required keys are present
+        for key in ("bar_type", "bar_size", "lookback_bars", "ibkr_duration", "required_cols"):
+            if key not in spec:
+                raise ValueError(f"Missing key in spec: {key}")
+        log.info("Data spec derived for %s: %s", signal_column, spec)
+        return spec
+    except Exception as exc:
+        log.warning("_derive_data_spec LLM call failed (%s) — using defaults", exc)
+        return _DEFAULT_SPEC
+
+
+def _fetch_ibkr_bars(symbol: str, data_spec: dict, parquet_path: str = ""):
+    """
+    Fetch historical OHLCV bars using the LLM-derived data spec.
+
+    Primary:  IBKR reqHistoricalData with spec parameters.
+    Fallback: read from parquet (same as before).
+
+    Returns a pandas DataFrame or None.
+    """
+    import pandas as pd
+
+    # --- IBKR path ---
+    if _IBKR_AVAILABLE and _ib is not None:
+        try:
+            from ib_insync import Stock, util
+            contract = Stock(symbol, "SMART", "USD")
+            _ib.qualifyContracts(contract)
+            bars = _ib.reqHistoricalData(
+                contract,
+                endDateTime     = "",
+                durationStr     = data_spec.get("ibkr_duration", "90 D"),
+                barSizeSetting  = data_spec.get("bar_size", "1 day"),
+                whatToShow      = data_spec.get("bar_type", "TRADES"),
+                useRTH          = True,
+                formatDate      = 1,
+                keepUpToDate    = False,
+            )
+            if bars:
+                df = util.df(bars)
+                log.info("IBKR returned %d bars for %s", len(df), symbol)
+                return df
+            log.warning("IBKR returned 0 bars for %s", symbol)
+        except Exception as exc:
+            log.warning("IBKR bar fetch failed for %s: %s — falling back to parquet", symbol, exc)
+
+    # --- Parquet fallback ---
+    if parquet_path and Path(parquet_path).exists():
+        df = pd.read_parquet(parquet_path)
+        if "symbol" in df.columns:
+            df = df[df["symbol"] == symbol].copy()
+        log.info("Parquet fallback: %d rows for %s", len(df), symbol)
+        return df
+
+    return None
+
 
 # ---------------------------------------------------------------------------
 # State
@@ -133,37 +316,47 @@ def _simulate_price(entry_price: float, hours_held: float) -> float:
     return round(entry_price * (1 + drift + noise), 4)
 
 
-def _compute_signal(symbol: str, parquet_path: str, current_price: float,
-                    signal_column: str = "momentum_5d") -> float | None:
+def _compute_signal(
+    symbol: str,
+    parquet_path: str,
+    current_price: float,
+    signal_column: str = "momentum_5d",
+    data_spec: dict | None = None,
+) -> float | None:
     """
-    Recompute the signal value using the most recent available price data
-    plus the current live price appended to the series.
+    Recompute the signal value using live bars (IBKR or parquet fallback)
+    plus the current price appended as the latest bar.
 
-    Uses the signal_formula from signal_package.json if available, so any
-    signal (RSI, MACD, custom LLM-designed, etc.) is recomputed the same
-    way the strategy agent computed it — not via hardcoded per-signal logic.
+    Data sourcing (priority order):
+      1. IBKR reqHistoricalData using the LLM-derived data_spec
+         (fetches exactly the right bar type / size / lookback for this signal)
+      2. Parquet file fallback (same as before — used when IBKR unavailable)
 
-    Falls back to hardcoded formulas for the three simple cases if no
-    signal_package.json exists.
+    Signal computation:
+      1. Exec the signal_formula from signal_package.json  ← handles any signal
+      2. Hardcoded fallback for momentum_5d / momentum_10d / returns
 
-    Returns None if data is unavailable or computation fails.
+    Returns None if data or formula is unavailable.
     """
-    if not parquet_path or not Path(parquet_path).exists():
+    import pandas as pd
+    import numpy as np
+
+    # --- Fetch bars (IBKR or parquet) ---
+    df = _fetch_ibkr_bars(symbol, data_spec or {}, parquet_path)
+    if df is None or df.empty:
         return None
+
     try:
-        import pandas as pd
-        import numpy as np
-
-        df = pd.read_parquet(parquet_path)
-
         # Filter to this symbol if multi-symbol parquet
         if "symbol" in df.columns:
             df = df[df["symbol"] == symbol].copy()
         else:
             df = df.copy()
 
-        # Ensure sorted by date
-        date_col = "date" if "date" in df.columns else df.columns[0]
+        # Ensure sorted by date / time
+        date_col = "date" if "date" in df.columns else (
+            "timestamp" if "timestamp" in df.columns else df.columns[0]
+        )
         df = df.sort_values(date_col).reset_index(drop=True)
 
         price_col = "close" if "close" in df.columns else "price"
@@ -275,8 +468,8 @@ def start_monitor(
     log.info("=" * 60)
 
     # Load strategy spec for stop/take-profit
-    stop_loss_pct   = 0.05    # defaults
-    take_profit_pct = 0.10
+    stop_loss_pct       = 0.05    # defaults
+    take_profit_pct     = 0.10
     holding_period_days = 5
 
     if strategy_spec_path and Path(strategy_spec_path).exists():
@@ -289,6 +482,30 @@ def start_monitor(
         if params.get("holding_period"):
             holding_period_days = int(params["holding_period"])
 
+    # ------------------------------------------------------------------
+    # Derive signal-specific IBKR data spec via LLM (one-time, on open)
+    # Reads signal_formula from signal_package.json, asks NCSA what
+    # IBKR historical data is needed to recompute it, stores the result.
+    # ------------------------------------------------------------------
+    formula = None
+    _SIGNAL_PKG_PATHS = [
+        PROJECT_ROOT / "research" / "outputs" / "signal_package.json",
+        PROJECT_ROOT / "strategy" / "outputs" / "signal_package.json",
+    ]
+    for pkg_path in _SIGNAL_PKG_PATHS:
+        if pkg_path.exists():
+            try:
+                pkg = json.loads(pkg_path.read_text())
+                if pkg.get("signal_column") == signal_column and pkg.get("signal_formula"):
+                    formula = pkg["signal_formula"]
+                    break
+            except Exception:
+                pass
+
+    log.info("Deriving IBKR data spec for signal=%s …", signal_column)
+    data_spec = _derive_data_spec(formula or "", signal_column)
+    log.info("Data spec: %s", data_spec)
+
     state = _load_state()
     state[symbol] = {
         "symbol":               symbol,
@@ -299,9 +516,11 @@ def start_monitor(
         "take_profit_pct":      take_profit_pct,
         "holding_period_days":  holding_period_days,
         "signal_column":        signal_column,
+        "signal_formula":       formula,
         "entry_signal_value":   entry_signal_value,
         "parquet_path":         parquet_path,
         "strategy_spec_path":   strategy_spec_path,
+        "data_spec":            data_spec,   # ← stored once, reused every poll
         "last_check":           None,
         "n_checks":             0,
         "alert_history":        [],
@@ -311,8 +530,9 @@ def start_monitor(
     stop_price   = round(entry_price * (1 - stop_loss_pct), 4)
     target_price = round(entry_price * (1 + take_profit_pct), 4) if take_profit_pct else None
 
-    log.info("Monitor registered: %s  stop=%.2f  target=%s  max_hold=%dd",
-             symbol, stop_price, f"{target_price:.2f}" if target_price else "none", holding_period_days)
+    log.info("Monitor registered: %s  stop=%.2f  target=%s  max_hold=%dd  data_spec=%s",
+             symbol, stop_price, f"{target_price:.2f}" if target_price else "none",
+             holding_period_days, data_spec.get("ibkr_duration"))
 
     return {
         "status":               "monitoring",
@@ -322,6 +542,7 @@ def start_monitor(
         "take_profit_price":    target_price,
         "holding_period_days":  holding_period_days,
         "signal_column":        signal_column,
+        "data_spec":            data_spec,
         "monitor_state_path":   str(_STATE_FILE),
         "poll_recommendation":  "Call get_position_health every 15 minutes during market hours (9:30am–4pm ET).",
     }
@@ -368,6 +589,7 @@ def get_position_health(symbol: str) -> dict:
     entry_signal_value  = pos["entry_signal_value"]
     entry_ts            = pos["entry_timestamp"]
     parquet_path        = pos.get("parquet_path", "")
+    data_spec           = pos.get("data_spec")   # LLM-derived at position open
 
     hours_held = _hours_since(entry_ts)
     days_held  = hours_held / 24.0
@@ -394,8 +616,10 @@ def get_position_health(symbol: str) -> dict:
     pct_to_stop    = (current_price - stop_loss_price) / entry_price * 100
     pct_to_target  = ((take_profit_price - current_price) / entry_price * 100) if take_profit_price else None
 
-    # --- Signal health ---
-    current_signal = _compute_signal(symbol, parquet_path, current_price, signal_column)
+    # --- Signal health (uses LLM-derived data spec for IBKR bar fetch) ---
+    current_signal = _compute_signal(
+        symbol, parquet_path, current_price, signal_column, data_spec
+    )
     signal_reversed = (
         current_signal is not None and
         entry_signal_value != 0 and
