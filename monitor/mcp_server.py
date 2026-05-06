@@ -139,40 +139,92 @@ def _compute_signal(symbol: str, parquet_path: str, current_price: float,
     Recompute the signal value using the most recent available price data
     plus the current live price appended to the series.
 
-    Returns None if data is unavailable.
+    Uses the signal_formula from signal_package.json if available, so any
+    signal (RSI, MACD, custom LLM-designed, etc.) is recomputed the same
+    way the strategy agent computed it — not via hardcoded per-signal logic.
+
+    Falls back to hardcoded formulas for the three simple cases if no
+    signal_package.json exists.
+
+    Returns None if data is unavailable or computation fails.
     """
     if not parquet_path or not Path(parquet_path).exists():
         return None
     try:
         import pandas as pd
+        import numpy as np
+
         df = pd.read_parquet(parquet_path)
 
         # Filter to this symbol if multi-symbol parquet
         if "symbol" in df.columns:
-            df = df[df["symbol"] == symbol]
+            df = df[df["symbol"] == symbol].copy()
+        else:
+            df = df.copy()
 
         # Ensure sorted by date
         date_col = "date" if "date" in df.columns else df.columns[0]
-        df = df.sort_values(date_col)
+        df = df.sort_values(date_col).reset_index(drop=True)
 
         price_col = "close" if "close" in df.columns else "price"
+
+        # Append current live price as a new row so the formula sees it
+        last_row = df.iloc[-1].to_dict()
+        last_row[price_col] = current_price
+        df = pd.concat([df, pd.DataFrame([last_row])], ignore_index=True)
+
+        # ----------------------------------------------------------------
+        # Primary path: exec the formula from signal_package.json
+        # This handles any signal — RSI, MACD, regime-filtered, LLM-custom
+        # ----------------------------------------------------------------
+        _SIGNAL_PKG_PATHS = [
+            PROJECT_ROOT / "research"  / "outputs" / "signal_package.json",
+            PROJECT_ROOT / "strategy"  / "outputs" / "signal_package.json",
+        ]
+        formula = None
+        for pkg_path in _SIGNAL_PKG_PATHS:
+            if pkg_path.exists():
+                try:
+                    pkg = json.loads(pkg_path.read_text())
+                    if pkg.get("signal_column") == signal_column and pkg.get("signal_formula"):
+                        formula = pkg["signal_formula"]
+                        break
+                except Exception:
+                    pass
+
+        if formula:
+            exec_ns: dict = {"df": df, "pd": pd, "np": np}
+            for stmt in formula.split(";"):
+                stmt = stmt.strip()
+                if stmt:
+                    exec(stmt, exec_ns)  # noqa: S102
+            df = exec_ns["df"]
+            if signal_column in df.columns:
+                val = df[signal_column].iloc[-1]
+                if pd.notna(val):
+                    log.info("Signal recomputed via formula  %s=%.6f", signal_column, float(val))
+                    return round(float(val), 6)
+            log.warning("Formula exec succeeded but column %s missing or NaN", signal_column)
+
+        # ----------------------------------------------------------------
+        # Fallback: hardcoded logic for simple signals (no package found)
+        # ----------------------------------------------------------------
         prices = list(df[price_col].values)
-        prices.append(current_price)   # append today's live price
 
         if "momentum" in signal_column and "5" in signal_column:
             if len(prices) >= 6:
-                val = (prices[-1] - prices[-6]) / prices[-6]
-                return round(float(val), 6)
+                return round(float((prices[-1] - prices[-6]) / prices[-6]), 6)
         elif "momentum" in signal_column and "10" in signal_column:
             if len(prices) >= 11:
-                val = (prices[-1] - prices[-11]) / prices[-11]
-                return round(float(val), 6)
+                return round(float((prices[-1] - prices[-11]) / prices[-11]), 6)
         elif "returns" in signal_column:
             if len(prices) >= 2:
                 import math
                 return round(float(math.log(prices[-1] / prices[-2])), 6)
 
+        log.warning("Could not recompute signal %s — no formula and no hardcoded fallback", signal_column)
         return None
+
     except Exception as exc:
         log.warning("Could not recompute signal: %s", exc)
         return None
