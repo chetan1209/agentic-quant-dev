@@ -54,8 +54,9 @@ mcp = FastMCP("execution-agent")
 # ---------------------------------------------------------------------------
 # State files — persisted across tool calls
 # ---------------------------------------------------------------------------
-_ORDER_LOG   = LOG_DIR / "order_log.json"
-_POS_STATE   = LOG_DIR / "positions.json"
+_ORDER_LOG        = LOG_DIR / "order_log.json"
+_POS_STATE        = LOG_DIR / "positions.json"
+_STRATEGY_LOOP_RESULT = PROJECT_ROOT / "strategy" / "outputs" / "loop_result.json"
 
 def _load_json(path: Path, default):
     if path.exists():
@@ -128,6 +129,30 @@ def place_order(
     log.info("=" * 60)
     log.info("TOOL: place_order  %s %d %s @ %.2f", side, quantity, symbol, reference_price)
     log.info("=" * 60)
+
+    # -----------------------------------------------------------------------
+    # HARD GATE — enforce strategy loop verdict before doing anything else.
+    # Reads loop_result.json written by the strategy agent.  If order_ready
+    # is false the order is rejected in code regardless of what the LLM says.
+    # -----------------------------------------------------------------------
+    if _STRATEGY_LOOP_RESULT.exists():
+        try:
+            loop_result = json.loads(_STRATEGY_LOOP_RESULT.read_text())
+            if not loop_result.get("order_ready", True):
+                verdict  = loop_result.get("final_verdict", "UNKNOWN")
+                evidence = loop_result.get("evidence", [])
+                log.warning("🚫 ORDER BLOCKED — strategy verdict=%s  order_ready=false", verdict)
+                return {
+                    "status":        "blocked",
+                    "reason":        (
+                        f"Strategy loop returned verdict={verdict} with order_ready=false. "
+                        "Order rejected. Re-run run_strategy_loop and wait for order_ready=true."
+                    ),
+                    "final_verdict": verdict,
+                    "evidence":      evidence,
+                }
+        except Exception as exc:
+            log.warning("Could not read loop_result.json — skipping verdict gate: %s", exc)
 
     # Read strategy spec for sl/tp if not provided
     if strategy_spec_path and Path(strategy_spec_path).exists():
