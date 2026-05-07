@@ -81,6 +81,34 @@ _HAS_NCSA     = bool(_NCSA_API_KEY)
 if not _HAS_NCSA:
     log.warning("NCSA_API_KEY not set — data spec derivation will use fallback defaults")
 
+# ---------------------------------------------------------------------------
+# Alpaca connection (price + bar data source when IBKR unavailable)
+# ---------------------------------------------------------------------------
+_ALPACA_AVAILABLE = False
+_alpaca_trading   = None
+_alpaca_data      = None
+
+def _try_connect_alpaca_monitor():
+    global _ALPACA_AVAILABLE, _alpaca_trading, _alpaca_data
+    api_key    = os.environ.get("ALPACA_API_KEY", "").strip()
+    secret_key = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+    paper      = os.environ.get("ALPACA_PAPER", "true").strip().lower() != "false"
+    if not api_key or not secret_key:
+        return False
+    try:
+        from alpaca.trading.client import TradingClient
+        from alpaca.data.historical import StockHistoricalDataClient
+        _alpaca_trading = TradingClient(api_key, secret_key, paper=paper)
+        _alpaca_data    = StockHistoricalDataClient(api_key, secret_key)
+        _ALPACA_AVAILABLE = True
+        log.info("✅ Monitor: Alpaca connected (%s)", "paper" if paper else "live")
+        return True
+    except Exception as exc:
+        log.info("⚠️  Monitor: Alpaca not reachable (%s)", exc)
+        return False
+
+_try_connect_alpaca_monitor()
+
 
 def _call_ncsa(system_prompt: str, user_message: str) -> str:
     """Call the NCSA chat API (non-streaming) and return the assistant text."""
@@ -235,8 +263,34 @@ def _fetch_ibkr_bars(symbol: str, data_spec: dict, parquet_path: str = ""):
         except Exception as exc:
             log.warning("IBKR bar fetch failed for %s: %s — falling back to parquet", symbol, exc)
 
+    # --- Alpaca fallback ---
+    if _ALPACA_AVAILABLE and _alpaca_data is not None:
+        try:
+            import pandas as pd
+            from alpaca.data.requests import StockBarsRequest
+            from alpaca.data.timeframe import TimeFrame
+            from datetime import timedelta
+
+            bar_size   = data_spec.get("bar_size", "1 day")
+            lookback   = data_spec.get("lookback_bars", 60)
+            timeframe  = TimeFrame.Day if "day" in bar_size else TimeFrame.Hour
+            start_date = (datetime.now(timezone.utc) - timedelta(days=lookback + 10)).date().isoformat()
+
+            req  = StockBarsRequest(symbol_or_symbols=symbol, timeframe=timeframe, start=start_date)
+            bars = _alpaca_data.get_stock_bars(req)
+            df   = bars.df.reset_index()
+            if "symbol" in df.columns:
+                df = df[df["symbol"] == symbol].copy()
+            df = df.rename(columns={"close": "close", "open": "open",
+                                     "high": "high", "low": "low", "volume": "volume"})
+            log.info("Alpaca returned %d bars for %s", len(df), symbol)
+            return df
+        except Exception as exc:
+            log.warning("Alpaca bar fetch failed for %s: %s", symbol, exc)
+
     # --- Parquet fallback ---
     if parquet_path and Path(parquet_path).exists():
+        import pandas as pd
         df = pd.read_parquet(parquet_path)
         if "symbol" in df.columns:
             df = df[df["symbol"] == symbol].copy()
@@ -284,21 +338,34 @@ _try_ibkr()
 
 
 def _get_live_price(symbol: str) -> float | None:
-    """Fetch current market price from IBKR. Returns None if unavailable."""
-    if not _IBKR_AVAILABLE or _ib is None:
-        return None
-    try:
-        from ib_insync import Stock
-        contract = Stock(symbol, "SMART", "USD")
-        ticker   = _ib.reqMktData(contract, "", False, False)
-        _ib.sleep(1.5)
-        price = ticker.last or ticker.close or ticker.bid
-        _ib.cancelMktData(contract)
-        if price and price > 0:
-            log.info("Live price %s = %.4f", symbol, price)
-            return float(price)
-    except Exception as exc:
-        log.warning("Failed to get live price for %s: %s", symbol, exc)
+    """Fetch current market price — IBKR first, then Alpaca, then None."""
+    # IBKR path
+    if _IBKR_AVAILABLE and _ib is not None:
+        try:
+            from ib_insync import Stock
+            contract = Stock(symbol, "SMART", "USD")
+            ticker   = _ib.reqMktData(contract, "", False, False)
+            _ib.sleep(1.5)
+            price = ticker.last or ticker.close or ticker.bid
+            _ib.cancelMktData(contract)
+            if price and price > 0:
+                log.info("IBKR live price %s = %.4f", symbol, price)
+                return float(price)
+        except Exception as exc:
+            log.warning("IBKR price failed for %s: %s", symbol, exc)
+
+    # Alpaca path
+    if _ALPACA_AVAILABLE and _alpaca_data is not None:
+        try:
+            from alpaca.data.requests import StockLatestQuoteRequest
+            req   = StockLatestQuoteRequest(symbol_or_symbols=symbol)
+            quote = _alpaca_data.get_stock_latest_quote(req)
+            price = float(quote[symbol].ask_price or quote[symbol].bid_price)
+            if price > 0:
+                log.info("Alpaca live price %s = %.4f", symbol, price)
+                return price
+        except Exception as exc:
+            log.warning("Alpaca price failed for %s: %s", symbol, exc)
     return None
 
 

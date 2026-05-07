@@ -87,11 +87,44 @@ def _try_connect_ibkr(host: str = "127.0.0.1", port: int = 7497, client_id: int 
         log.info("✅ Connected to IBKR at %s:%d", host, port)
         return True
     except Exception as exc:
-        log.info("⚠️  IBKR not reachable (%s) — running in dry-run simulation mode", exc)
+        log.info("⚠️  IBKR not reachable (%s)", exc)
         _IBKR_AVAILABLE = False
         return False
 
 _try_connect_ibkr()
+
+# ---------------------------------------------------------------------------
+# Alpaca connection attempt (fallback when IBKR is unavailable)
+# ---------------------------------------------------------------------------
+_ALPACA_AVAILABLE  = False
+_alpaca_trading    = None   # TradingClient
+_alpaca_data       = None   # StockHistoricalDataClient
+
+def _try_connect_alpaca():
+    global _ALPACA_AVAILABLE, _alpaca_trading, _alpaca_data
+    api_key    = os.environ.get("ALPACA_API_KEY", "").strip()
+    secret_key = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+    paper      = os.environ.get("ALPACA_PAPER", "true").strip().lower() != "false"
+    if not api_key or not secret_key:
+        log.info("Alpaca credentials not set — skipping Alpaca connection")
+        return False
+    try:
+        from alpaca.trading.client import TradingClient
+        from alpaca.data.historical import StockHistoricalDataClient
+        _alpaca_trading = TradingClient(api_key, secret_key, paper=paper)
+        _alpaca_data    = StockHistoricalDataClient(api_key, secret_key)
+        acct = _alpaca_trading.get_account()
+        _ALPACA_AVAILABLE = True
+        mode = "paper" if paper else "live"
+        log.info("✅ Alpaca connected (%s)  account=%s  cash=%s", mode, acct.id, acct.cash)
+        return True
+    except Exception as exc:
+        log.info("⚠️  Alpaca not reachable (%s) — falling back to dry-run", exc)
+        _ALPACA_AVAILABLE = False
+        return False
+
+if not _IBKR_AVAILABLE:
+    _try_connect_alpaca()
 
 
 # ---------------------------------------------------------------------------
@@ -172,8 +205,8 @@ def place_order(
         "stop_loss_pct":   stop_loss_pct or None,
         "take_profit_pct": take_profit_pct or None,
         "rationale":       rationale,
-        "status":          "pending",
-        "mode":            "live" if _IBKR_AVAILABLE else "dry-run",
+        "status": "pending",
+        "mode":   "ibkr" if _IBKR_AVAILABLE else ("alpaca" if _ALPACA_AVAILABLE else "dry-run"),
     }
 
     # --- IBKR path ---
@@ -182,20 +215,16 @@ def place_order(
             from ibkr_trading_agent.config import Settings
             from ibkr_trading_agent.models import OrderRequest
             from ibkr_trading_agent.risk.manager import RiskLimits, RiskManager
-            from ibkr_trading_agent.execution.order_service import OrderService
-            from ibkr_trading_agent.broker.ibkr_client import IBKRClient
+            from ib_insync import Stock, MarketOrder
 
             settings = Settings.from_env()
             limits   = RiskLimits(
-                max_order_notional   = settings.risk_max_order_notional,
-                max_position_notional= settings.risk_max_position_notional,
-                max_daily_loss       = settings.risk_max_daily_loss,
+                max_order_notional    = settings.risk_max_order_notional,
+                max_position_notional = settings.risk_max_position_notional,
+                max_daily_loss        = settings.risk_max_daily_loss,
             )
-            # Reuse existing IB connection
-            from ib_insync import Stock, MarketOrder, StopOrder, LimitOrder
             contract = Stock(symbol, "SMART", "USD")
             _ib.qualifyContracts(contract)
-
             req = OrderRequest(
                 symbol          = symbol,
                 side            = side.upper(),
@@ -205,22 +234,58 @@ def place_order(
                 stop_loss_pct   = stop_loss_pct or None,
                 take_profit_pct = take_profit_pct or None,
             )
-            risk  = RiskManager(limits)
-            decision = risk.evaluate(req)
+            decision = RiskManager(limits).evaluate(req)
             if not decision.approved:
                 log.warning("Risk check FAILED: %s", decision.reason)
                 return {"status": "rejected", "reason": decision.reason}
-
             trade = _ib.placeOrder(contract, MarketOrder(side.upper(), quantity))
-            order_record["status"]   = "submitted"
-            order_record["ibkr_id"]  = trade.order.orderId
+            order_record["status"]  = "submitted"
+            order_record["ibkr_id"] = trade.order.orderId
             log.info("Order submitted to IBKR. orderId=%s", trade.order.orderId)
-
         except Exception as exc:
             log.error("IBKR order failed: %s", exc)
-            order_record["status"] = "error"
-            order_record["error"]  = str(exc)
             return {"status": "error", "message": str(exc), "order": order_record}
+
+    # --- Alpaca path ---
+    elif _ALPACA_AVAILABLE and _alpaca_trading is not None:
+        try:
+            from alpaca.trading.requests import (
+                MarketOrderRequest, StopLossRequest, TakeProfitRequest,
+            )
+            from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass
+
+            alpaca_side = OrderSide.BUY if side.upper() == "BUY" else OrderSide.SELL
+
+            # Build bracket vs simple order
+            if stop_loss_pct or take_profit_pct:
+                sl_price = round(reference_price * (1 - stop_loss_pct), 2) if stop_loss_pct else None
+                tp_price = round(reference_price * (1 + take_profit_pct), 2) if take_profit_pct else None
+                req = MarketOrderRequest(
+                    symbol        = symbol,
+                    qty           = quantity,
+                    side          = alpaca_side,
+                    time_in_force = TimeInForce.DAY,
+                    order_class   = OrderClass.BRACKET,
+                    stop_loss     = StopLossRequest(stop_price=sl_price) if sl_price else None,
+                    take_profit   = TakeProfitRequest(limit_price=tp_price) if tp_price else None,
+                )
+            else:
+                req = MarketOrderRequest(
+                    symbol        = symbol,
+                    qty           = quantity,
+                    side          = alpaca_side,
+                    time_in_force = TimeInForce.DAY,
+                )
+
+            order = _alpaca_trading.submit_order(req)
+            order_record["status"]     = "submitted"
+            order_record["alpaca_id"]  = str(order.id)
+            order_record["fill_price"] = float(order.filled_avg_price or reference_price)
+            log.info("✅ Alpaca order submitted  id=%s  status=%s", order.id, order.status)
+        except Exception as exc:
+            log.error("Alpaca order failed: %s", exc)
+            return {"status": "error", "message": str(exc), "order": order_record}
+
     else:
         # --- Dry-run simulation ---
         fill_price = reference_price
@@ -400,22 +465,45 @@ def get_portfolio_snapshot() -> dict:
 
     positions_data = get_position_status("")
 
-    # If IBKR connected, try to get account values
-    cash = 100_000.0   # default starting cash
+    cash = 100_000.0
     daily_pnl = 0.0
+    broker_mode = "dry-run"
+
     if _IBKR_AVAILABLE and _ib is not None:
+        broker_mode = "ibkr"
         try:
             for av in _ib.accountValues():
                 if av.tag == "CashBalance" and av.currency == "USD":
                     cash = float(av.value)
-                if av.tag == "DayTradesRemaining":
-                    pass
             daily_pnl_vals = [av for av in _ib.accountValues()
                               if av.tag == "RealizedPnL" and av.currency == "USD"]
             if daily_pnl_vals:
                 daily_pnl = float(daily_pnl_vals[0].value)
         except Exception as exc:
             log.warning("Could not fetch IBKR account values: %s", exc)
+
+    elif _ALPACA_AVAILABLE and _alpaca_trading is not None:
+        broker_mode = "alpaca"
+        try:
+            acct      = _alpaca_trading.get_account()
+            cash      = float(acct.cash)
+            daily_pnl = float(acct.equity) - float(acct.last_equity)
+            # Enrich positions from Alpaca
+            alpaca_positions = {p.symbol: p for p in _alpaca_trading.get_all_positions()}
+            positions_data_local = {}
+            for sym, pos in alpaca_positions.items():
+                positions_data_local[sym] = {
+                    "quantity":           int(pos.qty),
+                    "avg_cost":           round(float(pos.avg_entry_price), 4),
+                    "current_price":      round(float(pos.current_price), 4),
+                    "unrealized_pnl":     round(float(pos.unrealized_pl), 2),
+                    "unrealized_pnl_pct": round(float(pos.unrealized_plpc) * 100, 3),
+                    "entry_date":         "",
+                    "price_source":       "alpaca_live",
+                }
+            positions_data = {"positions": positions_data_local}
+        except Exception as exc:
+            log.warning("Could not fetch Alpaca account values: %s", exc)
 
     positions  = positions_data.get("positions", {})
     total_upnl = sum(p["unrealized_pnl"] for p in positions.values())
@@ -424,6 +512,7 @@ def get_portfolio_snapshot() -> dict:
     return {
         "status":              "success",
         "timestamp":           datetime.now(timezone.utc).isoformat(),
+        "broker_mode":         broker_mode,
         "cash":                round(cash, 2),
         "equity":              round(equity, 2),
         "unrealized_pnl":      round(total_upnl, 2),
@@ -431,6 +520,7 @@ def get_portfolio_snapshot() -> dict:
         "n_open_positions":    len([p for p in positions.values() if p["quantity"] != 0]),
         "positions":           positions,
         "ibkr_connected":      _IBKR_AVAILABLE,
+        "alpaca_connected":    _ALPACA_AVAILABLE,
         "order_log_path":      str(_ORDER_LOG),
     }
 
