@@ -1,0 +1,7 @@
+{
+  "max_strategies": 50,
+  "min_sharpe": 0.0,
+  "min_trades": 3,
+  "initial_capital": 100000.0,
+  "position_size_pct": 0.1
+}

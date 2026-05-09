@@ -1,0 +1,9 @@
+{
+  "file_path": "examples/sample_data.parquet",
+  "date_column": "date",
+  "symbol_column": "symbol",
+  "price_column": "close",
+  "start_date": "2022-01-01",
+  "end_date": "2023-12-31",
+  "symbols": ["AAPL", "MSFT", "GOOG"]
+}

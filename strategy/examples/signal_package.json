@@ -1,0 +1,8 @@
+{
+  "signal_column": "momentum_5d",
+  "entry_threshold_values": [0.01, 0.02, 0.03],
+  "exit_threshold_values": [0.0, 0.005],
+  "holding_period_values": [5, 10, 20],
+  "stop_loss_values": [0.03, 0.05, null],
+  "take_profit_values": [0.07, 0.10, null]
+}

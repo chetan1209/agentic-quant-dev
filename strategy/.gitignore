@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# Outputs
+outputs/
+
+# Environment variables
+.env
+.env.*
+
+# Parquet / data files (generated)
+examples/sample_data.parquet
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# macOS
+.DS_Store
+
+# Pyright
+pyrightconfig.json
+
+# Claude worktrees
+.claude/

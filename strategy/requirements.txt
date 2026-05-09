@@ -1,0 +1,6 @@
+pandas>=2.0
+numpy
+pyarrow
+python-dotenv>=1.0.0
+requests
+mcp

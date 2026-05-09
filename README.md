@@ -1,93 +1,115 @@
-# group_04_project
+# IE421 Group 4 — Agentic AI Quant Developer
 
+End-to-end agentic quant pipeline: data ingestion → LLM research → backtest → live execution.
 
+**Team:** Advait Gaur, Victor Barich, Chetan Tripaathi, Yixuan Wang
 
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Architecture
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.engr.illinois.edu/ie421_high_frequency_trading_spring_2026/ie421_hft_spring_2026_group_04/group_04_project.git
-git branch -M main
-git push -uf origin main
+┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+│  ingestion   │ → │   research   │ → │   strategy   │ → │  execution   │
+│  IEX pcaps + │   │  3 LLM       │   │  backtest +  │   │  IBKR paper/ │
+│  Finnhub     │   │  agents:     │   │  param grid  │   │  live orders │
+│  sentiment   │   │  feature/    │   │  search      │   │              │
+│  → parquet   │   │  research/   │   │              │   │              │
+│              │   │  strategy    │   │              │   │              │
+└──────────────┘   └──────────────┘   └──────────────┘   └──────────────┘
+       │                  │                  │                  │
+       └──────────────────┴──────────────────┴──────────────────┘
+                            data/  (shared interchange)
 ```
 
-## Integrate with your tools
+Each stage lives in its own top-level directory and was developed on its own branch.
+This unified branch wires them into a single runnable pipeline via `pipeline/run_pipeline.py`.
 
-- [ ] [Set up project integrations](https://gitlab.engr.illinois.edu/ie421_high_frequency_trading_spring_2026/ie421_hft_spring_2026_group_04/group_04_project/-/settings/integrations)
+## Repository Layout
 
-## Collaborate with your team
+| Directory | Source branch | Owner | Role |
+|---|---|---|---|
+| [`ingestion/`](ingestion/) | `ingestion` | Victor / team | Download IEX DEEP pcaps + Finnhub sentiment, output per-ticker parquet |
+| [`research/`](research/) | `Research` | Advait / team | 3-agent LLM pipeline: feature generation → computation → strategy ideation |
+| [`strategy/`](strategy/) | `strategy-agent` | Chetan / team | Threshold-momentum backtest + parameter grid search |
+| [`execution/`](execution/) | `ibkr-interface` | Yixuan | IBKR order submission + risk checks |
+| [`pipeline/`](pipeline/) | (new) | shared | Top-level orchestrator that chains all four stages |
+| [`data/`](data/) | (new) | shared | Run artifacts: intermediate parquet, strategy specs, backtest reports |
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+## Quick Start (Demo Mode — no external services needed)
 
-## Test and Deploy
+The demo path uses synthetic OHLCV data and dry-run order submission, so it runs end-to-end on any machine with no Vagrant VM, no API keys, and no TWS connection.
 
-Use the built-in continuous integration in GitLab.
+```bash
+# 1. Install (single virtualenv covers all stages)
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+# 2. Run the full pipeline in demo mode
+python -m pipeline.run_pipeline --demo
+```
 
-***
+What `--demo` does:
+1. Generates synthetic OHLCV+momentum parquet via `strategy/examples/generate_sample_data.py`
+2. **Skips ingestion** (no Vagrant VM needed)
+3. **Skips research LLM agents** (no API keys needed)
+4. Runs `strategy/main.py` backtest grid search → writes `data/run_<ts>/strategy_spec.json`
+5. Runs `execution` adapter in dry-run mode → prints the IBKR order it *would* submit
 
-# Editing this README
+Expected runtime: ~30s. Final output is a JSON strategy spec plus a printed list of orders.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## Full Pipeline
 
-## Suggestions for a good README
+To run any stage with real services, drop the `--demo` flag and provide the relevant credentials in `.env`:
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```bash
+# .env
+ANTHROPIC_API_KEY=...      # for research/ LLM agents
+GEMINI_API_KEY=...         # for strategy/ LLM advisor (optional)
+FINNHUB_API_KEY=...        # for ingestion/ sentiment
 
-## Name
-Choose a self-explaining name for your project.
+IBKR_HOST=127.0.0.1
+IBKR_PORT=7497             # paper-TWS; 4002 for paper-Gateway
+IBKR_CLIENT_ID=1
+RISK_MAX_ORDER_NOTIONAL=25000
+RISK_MAX_POSITION_NOTIONAL=100000
+RISK_MAX_DAILY_LOSS=2000
+RISK_ENABLE_KILL_SWITCH=true
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+Then:
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+```bash
+python -m pipeline.run_pipeline \
+    --skip-ingestion \              # use already-downloaded parquet in ingestion/parquet_files
+    --research-symbol SPY \         # which ticker the research agent analyses
+    --backtest-dataset ingestion/parquet_files/AAPL_book_updates.parquet \
+    --execute-mode paper            # dry-run | paper | live
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+`--execute-mode paper` requires TWS or IB Gateway running on the configured port and your paper account logged in.
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+## Per-Stage Documentation
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+Each stage's original README is preserved:
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+- [ingestion/README.md](ingestion/README.md) — IEX pcap download + Vagrant VM setup
+- [research/README.md](research/README.md) — 3-agent LLM ideation pipeline (see [CLAUDE.md](research/CLAUDE.md) for internals)
+- [strategy/README.md](strategy/README.md) — threshold-momentum template, parameter grid, LLM advisor
+- [execution/README.md](execution/README.md) — IBKR client, risk manager, CLI
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+## Testing
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+pytest execution/tests/                # IBKR risk manager
+pytest strategy/                       # if added
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+## Notes
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+- The four source branches (`ingestion`, `Research`, `strategy-agent`, `ibkr-interface`) are still active for individual development. This unified branch is the integration target — merge into it when a stage's contract is ready.
+- The `data/run_<ts>/` directories accumulate per-run artifacts and are gitignored.
+- IBKR execution defaults to paper-only (port 7497). Live trading requires explicit `--execute-mode live` and is intentionally hard to invoke.
 
 ## License
-For open source projects, say how it is licensed.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+MIT
