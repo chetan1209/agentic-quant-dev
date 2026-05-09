@@ -50,6 +50,8 @@ mcp = FastMCP("ingestion-agent")
 
 # Parquet output directory (matches ingestion/run_pipeline.py default)
 _PARQUET_DIR  = INGESTION_DIR / "parquet_files"
+# Also check project-root parquet_files/ for files checked in from ingestion branch
+_ROOT_PARQUET_DIR = PROJECT_ROOT / "parquet_files"
 _STRATEGY_SAMPLE = PROJECT_ROOT / "strategy" / "examples" / "sample_data.parquet"
 
 
@@ -73,15 +75,36 @@ def _vagrant_available() -> bool:
 
 
 def _find_parquets(ticker: str) -> list[Path]:
-    """Find all parquet files for a given ticker in the parquet dir."""
-    _PARQUET_DIR.mkdir(parents=True, exist_ok=True)
-    # Check both naming conventions: AAPL.parquet, AAPL_trades.parquet, AAPL_book_updates.parquet
-    patterns = [f"{ticker}.parquet", f"{ticker}_trades.parquet", f"{ticker}_book_updates.parquet"]
+    """Find all parquet files for a given ticker.
+
+    Searches:
+    1. ingestion/parquet_files/ — primary output directory
+    2. <project_root>/parquet_files/ — files checked in from ingestion branch
+
+    Handles naming conventions:
+    - TICKER.parquet
+    - TICKER_trades.parquet
+    - TICKER_book_updates.parquet
+    - TICKER_trades_YYYYMMDD.parquet  (dated, from ingestion branch)
+    - TICKER_ohlcv.parquet            (pre-aggregated OHLCV)
+    """
     found = []
-    for p in patterns:
-        path = _PARQUET_DIR / p
-        if path.exists():
-            found.append(path)
+    for search_dir in [_PARQUET_DIR, _ROOT_PARQUET_DIR]:
+        search_dir.mkdir(parents=True, exist_ok=True)
+        # Fixed-name patterns
+        for pattern in [
+            f"{ticker}.parquet",
+            f"{ticker}_trades.parquet",
+            f"{ticker}_book_updates.parquet",
+            f"{ticker}_ohlcv.parquet",
+        ]:
+            path = search_dir / pattern
+            if path.exists():
+                found.append(path)
+        # Dated patterns: TICKER_trades_YYYYMMDD.parquet
+        for path in sorted(search_dir.glob(f"{ticker}_trades_????????.parquet")):
+            if path not in found:
+                found.append(path)
     return found
 
 

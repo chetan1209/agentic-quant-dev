@@ -591,7 +591,7 @@ _SIGNAL_CYCLE = [
     "momentum_5d", "momentum_10d", "rsi_14", "macd", "volatility", "returns",
 ]
 
-# Default thresholds per signal type (entry, exit lists)
+# Default thresholds per signal type (entry, exit lists) — for DAILY bars
 _SIGNAL_THRESHOLDS: dict[str, dict] = {
     "momentum_5d":  {"entry": [0.005, 0.01, 0.02, 0.03], "exit": [0.0, 0.005, 0.01]},
     "momentum_10d": {"entry": [0.01, 0.02, 0.03, 0.05],  "exit": [0.0, 0.005, 0.01]},
@@ -600,6 +600,22 @@ _SIGNAL_THRESHOLDS: dict[str, dict] = {
     "volatility":   {"entry": [0.003, 0.005, 0.008, 0.01], "exit": [0.001, 0.002, 0.003]},
     "returns":      {"entry": [0.002, 0.005, 0.01, 0.015], "exit": [-0.005, 0.0, 0.002]},
 }
+
+# Scaled thresholds for 1-MINUTE intraday bars (WFC moves ~0.01-0.05% per bar)
+# Entry/exit magnitudes are ~10x smaller than daily equivalents
+_SIGNAL_THRESHOLDS_1MIN: dict[str, dict] = {
+    "momentum_5d":  {"entry": [0.0003, 0.0005, 0.001, 0.002], "exit": [0.0, 0.0002, 0.0005]},
+    "momentum_10d": {"entry": [0.0005, 0.001, 0.002, 0.003],  "exit": [0.0, 0.0003, 0.001]},
+    "rsi_14":       {"entry": [55, 60, 65, 70],                "exit": [30, 40, 45]},
+    "macd":         {"entry": [0.0, 0.01, 0.02, 0.05],         "exit": [-0.05, -0.01, 0.0]},
+    "volatility":   {"entry": [0.0001, 0.0003, 0.0005, 0.001], "exit": [0.00005, 0.0001, 0.0002]},
+    "returns":      {"entry": [0.0001, 0.0003, 0.0005, 0.001], "exit": [-0.0005, 0.0, 0.0001]},
+}
+
+def _get_signal_thresholds(signal_column: str, is_intraday: bool = False) -> dict:
+    """Return appropriate entry/exit thresholds for a signal, scaled for bar resolution."""
+    table = _SIGNAL_THRESHOLDS_1MIN if is_intraday else _SIGNAL_THRESHOLDS
+    return table.get(signal_column, table.get("momentum_5d", {"entry": [0.005, 0.01, 0.02], "exit": [0.0, 0.005]}))
 
 # Prompt sent to NCSA when the local formula registry is exhausted and we need
 # the LLM to invent a brand-new signal from scratch.
@@ -689,12 +705,16 @@ def _apply_regime_filter(df: pd.DataFrame, sp: SignalPackage) -> tuple:
     return df, sp
 
 
-def _try_new_signal(df: pd.DataFrame, tried: set) -> tuple:
+def _try_new_signal(df: pd.DataFrame, tried: set, is_intraday: bool = False) -> tuple:
     """
     Pick the next untried signal from _SIGNAL_CYCLE, compute it, return
     (new_df, new_signal_package).  Returns (None, None) if all are exhausted.
+
+    Args:
+        is_intraday: If True, use intraday-scaled thresholds and shorter holding periods.
     """
     df = df.copy()
+    holding_periods = [3, 5, 10] if is_intraday else [5, 10, 20]
     for col in _SIGNAL_CYCLE:
         if col in tried:
             continue
@@ -709,17 +729,17 @@ def _try_new_signal(df: pd.DataFrame, tried: set) -> tuple:
                     exec(stmt, exec_ns)  # noqa: S102
             if col not in df.columns:
                 continue
-            thresh = _SIGNAL_THRESHOLDS.get(col, _SIGNAL_THRESHOLDS["momentum_5d"])
+            thresh = _get_signal_thresholds(col, is_intraday=is_intraday)
             sp = SignalPackage(
                 signal_column          = col,
                 signal_formula         = formula,
                 entry_threshold_values = thresh["entry"],
                 exit_threshold_values  = thresh["exit"],
-                holding_period_values  = [5, 10, 20],
+                holding_period_values  = holding_periods,
                 stop_loss_values       = [0.03, 0.05, None],
                 take_profit_values     = [0.07, 0.10, None],
             )
-            log.info("New signal selected: %s", col)
+            log.info("New signal selected: %s  (is_intraday=%s)", col, is_intraday)
             return df, sp
         except Exception as exc:
             log.warning("Could not compute signal '%s': %s", col, exc)
@@ -866,11 +886,35 @@ def _run_iteration(
     )
     is_sharpe = summary.best_metrics.get("sharpe_ratio", 0)
 
+    # --- detect intraday data and configure walk-forward windows accordingly ---
+    _date_col = dataset_config.date_column
+    _dates    = pd.to_datetime(df[_date_col]) if _date_col in df.columns else None
+    _is_intraday = False
+    _use_bar_wf  = False
+    _wf_train    = train_window_days
+    _wf_test     = test_window_days
+    if _dates is not None and len(_dates) > 1:
+        _bar_interval_min = (_dates.sort_values().diff().dropna().median().total_seconds() / 60)
+        _is_intraday = _bar_interval_min < 60 * 24  # less than a full day per bar
+        if _is_intraday:
+            # Use bar-based walk-forward windows sized to the dataset
+            # Target ~6-9 test windows; minimum 30 bars per test, 100 bars train
+            _n_bars   = len(df)
+            _wf_test  = max(30, _n_bars // 10)
+            _wf_train = max(100, _wf_test * 3)
+            _use_bar_wf = True
+            log.info(
+                "Intraday dataset detected (bar_interval=%.1f min). "
+                "Using bar-based walk-forward: train=%d bars, test=%d bars, total=%d bars.",
+                _bar_interval_min, _wf_train, _wf_test, _n_bars,
+            )
+
     # --- walk-forward ---
     template  = get_template("threshold_momentum")
     wf        = walk_forward_evaluate(
         df, template, signal_package, constraints, dataset_config,
-        train_window_days, test_window_days,
+        _wf_train, _wf_test,
+        use_bar_windows=_use_bar_wf,
     )
     wf_agg    = wf.get("aggregate", {})
     oos_sharpe   = wf_agg.get("stitched_oos_sharpe", 0)
@@ -1184,6 +1228,29 @@ def _strategy_loop_core(
         )
         log.info("LOOP: sample_data loaded — %d bars", len(df))
 
+    # ── Detect intraday resolution ─────────────────────────────────────────
+    _dc = DatasetConfig(file_path=ds_path).date_column
+    _is_intraday = False
+    if _dc in df.columns and len(df) > 1:
+        _ts = pd.to_datetime(df[_dc]).sort_values()
+        _med_gap_min = _ts.diff().dropna().median().total_seconds() / 60
+        _is_intraday = _med_gap_min < 60 * 24  # sub-daily bars
+        if _is_intraday:
+            log.info("LOOP: intraday data detected (median bar gap=%.1f min) — using intraday thresholds", _med_gap_min)
+            # Override initial signal package thresholds for intraday scale
+            _thresh = _get_signal_thresholds(sp.signal_column, is_intraday=True)
+            sp = SignalPackage(
+                signal_column          = sp.signal_column,
+                signal_formula         = sp.signal_formula,
+                entry_threshold_values = _thresh["entry"],
+                exit_threshold_values  = _thresh["exit"],
+                holding_period_values  = [3, 5, 10],
+                stop_loss_values       = sp.stop_loss_values,
+                take_profit_values     = sp.take_profit_values,
+            )
+            log.info("LOOP: initial signal package rescaled for intraday: entry=%s exit=%s",
+                     _thresh["entry"], _thresh["exit"])
+
     tried_signals   = {sp.signal_column}
     history         = []
     best_result     = None
@@ -1207,7 +1274,7 @@ def _strategy_loop_core(
             history.append({"iteration": i, "fix_applied": fix_label,
                             "error": str(exc)})
             # try next registry signal first
-            df2, sp2 = _try_new_signal(df, tried_signals)
+            df2, sp2 = _try_new_signal(df, tried_signals, is_intraday=_is_intraday)
             if df2 is not None:
                 df, sp = df2, sp2
                 tried_signals.add(sp.signal_column)
@@ -1298,7 +1365,7 @@ def _strategy_loop_core(
 
             else:
                 # "new_signal" or regime not applicable — try next registry signal
-                df2, sp2 = _try_new_signal(df, tried_signals)
+                df2, sp2 = _try_new_signal(df, tried_signals, is_intraday=_is_intraday)
                 if df2 is not None:
                     df, sp = df2, sp2
                     tried_signals.add(sp.signal_column)
