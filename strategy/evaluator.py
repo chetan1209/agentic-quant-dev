@@ -459,20 +459,35 @@ def _aggregate_walk_forward(
             "total_trades": 0,
         }
 
-    is_sharpes = [w["in_sample_sharpe"] for w in windows]
+    is_sharpes  = [w["in_sample_sharpe"] for w in windows]
     oos_sharpes = [w["oos_sharpe"] for w in windows]
+
+    avg_is  = float(np.mean(is_sharpes))  if is_sharpes  else 0.0
+    avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
+    gap     = avg_is - avg_oos
+
+    # Count ADVERSE windows (OOS Sharpe < 0)
+    n_adverse = sum(1 for s in oos_sharpes if s < 0)
+
+    # Trust verdict mirrors what run_walk_forward MCP tool does
+    if gap < 0.3:
+        trust_verdict = "TRUSTWORTHY"
+    elif gap < 0.6:
+        trust_verdict = "BORDERLINE"
+    else:
+        trust_verdict = "LIKELY_OVERFIT"
 
     return {
         "n_windows": len(windows),
-        "mean_in_sample_sharpe": float(np.mean(is_sharpes)) if is_sharpes else 0.0,
-        "mean_oos_sharpe": float(np.mean(oos_sharpes)) if oos_sharpes else 0.0,
+        "n_adverse": n_adverse,
+        "avg_in_sample_sharpe": avg_is,
+        "mean_in_sample_sharpe": avg_is,   # backwards compat alias
+        "avg_oos_sharpe": avg_oos,
+        "mean_oos_sharpe": avg_oos,         # backwards compat alias
         "stitched_oos_sharpe": oos_metrics.get("sharpe_ratio", 0.0),
         "stitched_oos_total_return_pct": oos_metrics.get("total_return_pct", 0.0),
         "stitched_oos_max_drawdown_pct": oos_metrics.get("max_drawdown_pct", 0.0),
         "stitched_oos_total_trades": oos_metrics.get("total_trades", 0),
-        "overfit_gap": (
-            float(np.mean(is_sharpes) - np.mean(oos_sharpes))
-            if is_sharpes and oos_sharpes
-            else 0.0
-        ),
+        "overfit_gap": gap,
+        "trust_verdict": trust_verdict,
     }
