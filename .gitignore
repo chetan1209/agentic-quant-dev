@@ -44,3 +44,4 @@ outputs/
 # Misc
 .backtest-man
 strategy/examples/_dataset_config_abs.json
+.claude/
