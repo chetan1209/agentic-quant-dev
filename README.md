@@ -1,114 +1,240 @@
 # IE421 Group 4 — Agentic AI Quant Developer
 
-End-to-end agentic quant pipeline: data ingestion → LLM research → backtest → live execution.
+An autonomous, LLM-driven quantitative trading pipeline where five AI agents coordinate end-to-end — from raw exchange data ingestion through signal research, strategy validation, live monitoring, and order execution — without a human making any trading decision.
 
 **Team:** Advait Gaur, Victor Barich, Chetan Tripaathi, Yixuan Wang
+
+---
 
 ## Architecture
 
 ```
-┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
-│  ingestion   │ → │   research   │ → │   strategy   │ → │  execution   │
-│  IEX pcaps + │   │  3 LLM       │   │  backtest +  │   │  IBKR paper/ │
-│  Finnhub     │   │  agents:     │   │  param grid  │   │  live orders │
-│  sentiment   │   │  feature/    │   │  search      │   │              │
-│  → parquet   │   │  research/   │   │              │   │              │
-│              │   │  strategy    │   │              │   │              │
-└──────────────┘   └──────────────┘   └──────────────┘   └──────────────┘
-       │                  │                  │                  │
-       └──────────────────┴──────────────────┴──────────────────┘
-                            data/  (shared interchange)
+┌─────────────┐   ┌─────────────┐   ┌──────────────────────┐   ┌─────────────┐   ┌─────────────┐
+│  ingestion  │──▶│  research   │──▶│       strategy       │──▶│  execution  │   │   monitor   │
+│             │   │             │   │                      │   │             │   │             │
+│ IEX DEEP    │   │ A1: feature │   │ • Backtest grid      │   │ • Hard gate │   │ • LLM data  │
+│ pcap parse  │   │ A2: compute │   │   search             │   │   (order_   │   │   spec per  │
+│ → 1-min     │   │ A3: signal  │   │ • Walk-forward OOS   │   │   ready)    │   │   signal    │
+│   OHLCV     │   │   design    │   │   validation         │   │ • Alpaca /  │   │ • exec()    │
+│ parquet     │   │ (NCSA LLM)  │   │ • Autonomous 8-iter  │   │   IBKR      │   │   formula   │
+│             │   │             │   │   refinement loop    │   │   bracket   │   │ • IBKR /    │
+│             │   │             │   │ • Verdict: YES /     │   │   orders    │   │   Alpaca /  │
+│             │   │             │   │   NO_HIGH_RISK / …   │   │             │   │   parquet   │
+└─────────────┘   └─────────────┘   └──────────────────────┘   └─────────────┘   └─────────────┘
+       │                 │                      │                      │                 │
+       └─────────────────┴──────────────────────┴──────────────────────┴─────────────────┘
+                                    Claude Desktop (MCP orchestrator)
 ```
 
-Each stage lives in its own top-level directory and was developed on its own branch.
-This unified branch wires them into a single runnable pipeline via `pipeline/run_pipeline.py`.
+Claude Desktop acts as the orchestrator — it calls each agent as an MCP tool, passes outputs between stages (parquet path → signal package → strategy spec → order), and interprets results.
+
+---
 
 ## Repository Layout
 
-| Directory | Source branch | Owner | Role |
-|---|---|---|---|
-| [`ingestion/`](ingestion/) | `ingestion` | Victor / team | Download IEX DEEP pcaps + Finnhub sentiment, output per-ticker parquet |
-| [`research/`](research/) | `Research` | Advait / team | 3-agent LLM pipeline: feature generation → computation → strategy ideation |
-| [`strategy/`](strategy/) | `strategy-agent` | Chetan / team | Threshold-momentum backtest + parameter grid search |
-| [`execution/`](execution/) | `ibkr-interface` | Yixuan | IBKR order submission + risk checks |
-| [`pipeline/`](pipeline/) | (new) | shared | Top-level orchestrator that chains all four stages |
-| [`data/`](data/) | (new) | shared | Run artifacts: intermediate parquet, strategy specs, backtest reports |
+| Directory | Owner | Role |
+|---|---|---|
+| [`ingestion/`](ingestion/) | Victor / team | Download IEX DEEP pcaps via Vagrant VM, parse tick data, aggregate to per-ticker OHLCV parquet |
+| [`research/`](research/) | Advait / team | 3-agent LLM pipeline (A1 feature generation → A2 DCE computation → A3 signal design) via NCSA Qwen 72B |
+| [`strategy/`](strategy/) | Chetan / team | Autonomous backtest + walk-forward loop, LLM recommendation, signal refinement |
+| [`execution/`](execution/) | Yixuan / team | Alpaca paper trading + IBKR order submission, risk manager, hard execution gate |
+| [`monitor/`](monitor/) | Chetan / team | Signal-agnostic live position monitoring with LLM-derived data spec |
+| [`pipeline/`](pipeline/) | shared | Top-level orchestrator that chains all stages |
+| [`parquet_files/`](parquet_files/) | shared | WFC real IEX tick data (4 days, 37,982 trades → 1,568 1-min bars) |
 
-## Quick Start (Demo Mode — no external services needed)
+---
 
-The demo path uses synthetic OHLCV data and dry-run order submission, so it runs end-to-end on any machine with no Vagrant VM, no API keys, and no TWS connection.
+## How It Works
 
-```bash
-# 1. Install (single virtualenv covers all stages)
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+### 1. Ingestion — Real IEX Exchange Feed
 
-# 2. Run the full pipeline in demo mode
-python -m pipeline.run_pipeline --demo
+The ingestion pipeline downloads IEX DEEP pcap files (the actual exchange message feed, ~10 GB/day) inside a Vagrant VM, parses individual trade messages, and aggregates them into 1-minute OHLCV bars saved as parquet. Currently includes 4 days of real WFC data (May 4–7 2026).
+
+### 2. Research — LLM Signal Design
+
+Three agents run in sequence via the NCSA-hosted Qwen 72B model:
+- **A1** analyzes the raw OHLCV data and identifies candidate features
+- **A2** uses the Deterministic Computation Engine (DCE) to compute features — 11 typed computation families (rolling stats, momentum, regime detection, etc.) executed deterministically from typed specs
+- **A3** synthesizes a trading signal: formula, entry/exit thresholds, holding period, stop-loss/take-profit values — all stored in `signal_package.json`
+
+### 3. Strategy — Autonomous Refinement Loop
+
+The strategy agent runs a fully autonomous loop (up to 8 iterations):
+
+```
+backtest (grid search) → walk-forward OOS validation → LLM verdict
+         ↑                                                    │
+         └────────── apply fix and retry ────────────────────┘
 ```
 
-What `--demo` does:
-1. Generates synthetic OHLCV+momentum parquet via `strategy/examples/generate_sample_data.py`
-2. **Skips ingestion** (no Vagrant VM needed)
-3. **Skips research LLM agents** (no API keys needed)
-4. Runs `strategy/main.py` backtest grid search → writes `data/run_<ts>/strategy_spec.json`
-5. Runs `execution` adapter in dry-run mode → prints the IBKR order it *would* submit
+**Fix priority order:**
+1. Apply regime filter — mask signal to NaN during ADVERSE market windows
+2. Cycle through signal registry — momentum_5d → momentum_10d → RSI_14 → MACD → volatility → returns
+3. Ask NCSA LLM to design a brand-new signal formula from scratch
 
-Expected runtime: ~30s. Final output is a JSON strategy spec plus a printed list of orders.
+**Walk-forward validation** splits data into rolling train/test windows. For intraday data (bar interval < 1 day), bar-based windowing is used instead of calendar days, enabling OOS validation on short datasets. The overfit gap (IS Sharpe − OOS Sharpe) is the primary risk metric — gap > 0.6 = `LIKELY_OVERFIT`.
 
-## Full Pipeline
+**Verdicts:** `YES` / `NO_HIGH_RISK` / `NO_UNSTABLE` / `NO_LOW_QUALITY`
 
-To run any stage with real services, drop the `--demo` flag and provide the relevant credentials in `.env`:
+### 4. Execution — Hard-Gated Order Submission
+
+`place_order()` enforces a **hard code-level gate** before any broker call:
+
+```python
+loop_result = json.loads(Path("strategy/outputs/loop_result.json").read_text())
+if not loop_result.get("order_ready", True):
+    return {"status": "blocked", "reason": f"verdict={verdict}, order_ready=false"}
+```
+
+No LLM parameter can bypass this — it is enforced in Python. On approval, real bracket orders (entry + stop-loss + take-profit) are submitted to Alpaca paper trading or IBKR. Priority chain: IBKR → Alpaca → dry-run.
+
+### 5. Monitor — Signal-Agnostic Position Tracking
+
+When a position opens, the monitor calls the NCSA LLM **once** to analyze the signal formula and derive the exact data spec needed (bar type, bar size, lookback). On every subsequent poll, it fetches live bars (IBKR → Alpaca → parquet fallback) and re-executes the signal formula via `exec()` — meaning any formula the strategy loop invents works in monitoring automatically.
+
+---
+
+## Quick Start (Demo Mode)
+
+Runs end-to-end with no Vagrant VM, no IBKR TWS, using existing WFC parquet data and Alpaca paper trading.
 
 ```bash
-# .env
-ANTHROPIC_API_KEY=...      # for research/ LLM agents
-GEMINI_API_KEY=...         # for strategy/ LLM advisor (optional)
-FINNHUB_API_KEY=...        # for ingestion/ sentiment
+# 1. Clone and install
+git clone <repo-url>
+cd group_04_project
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+# 2. Configure Claude Desktop MCP servers
+# Copy the block from claude_desktop_config.json.example into your Claude Desktop config
+
+# 3. In Claude Desktop, run:
+# "Run the full pipeline on WFC"
+```
+
+Claude will call each agent in sequence: ingestion → research → strategy → (execution if YES verdict).
+
+### Environment Variables
+
+Each MCP server is configured via environment variables in `claude_desktop_config.json`:
+
+```bash
+# Execution + Monitor
+ALPACA_API_KEY=...
+ALPACA_SECRET_KEY=...
+ALPACA_PAPER=true
 
 IBKR_HOST=127.0.0.1
-IBKR_PORT=7497             # paper-TWS; 4002 for paper-Gateway
+IBKR_PORT=7497
 IBKR_CLIENT_ID=1
+
+# Research + Strategy + Monitor (NCSA LLM)
+NCSA_API_KEY=...
+NCSA_MODEL=Qwen/Qwen2.5-VL-72B-Instruct
+NCSA_COURSE_NAME=IE-421_chetan
+
+# Risk limits
 RISK_MAX_ORDER_NOTIONAL=25000
 RISK_MAX_POSITION_NOTIONAL=100000
 RISK_MAX_DAILY_LOSS=2000
-RISK_ENABLE_KILL_SWITCH=true
+SIZING_MODE=fixed_quantity
+SIZING_FIXED_QUANTITY=10
 ```
 
-Then:
+---
 
-```bash
-python -m pipeline.run_pipeline \
-    --skip-ingestion \              # use already-downloaded parquet in ingestion/parquet_files
-    --research-symbol SPY \         # which ticker the research agent analyses
-    --backtest-dataset ingestion/parquet_files/AAPL_book_updates.parquet \
-    --execute-mode paper            # dry-run | paper | live
-```
+## MCP Tools Reference
 
-`--execute-mode paper` requires TWS or IB Gateway running on the configured port and your paper account logged in.
+### ingestion-agent
+| Tool | Description |
+|---|---|
+| `ingest_data(tickers, start_date, end_date)` | Run IEX pcap pipeline via Vagrant VM |
+| `get_latest_parquet(ticker)` | Return path to most recent parquet for a ticker |
+| `check_data_freshness(ticker, max_age_days)` | Check if local data is fresh enough for trading |
+
+### research-agent
+| Tool | Description |
+|---|---|
+| `generate_signal(parquet_path, symbol, resolution)` | Launch A1→A2→A3 pipeline, write signal_package.json |
+| `refine_signal(feedback)` | Refine signal based on strategy feedback |
+| `get_refine_result()` | Poll refinement status |
+
+### strategy-agent
+| Tool | Description |
+|---|---|
+| `run_backtest(dataset_path, signal_path, ...)` | In-sample grid search, return best params |
+| `run_walk_forward(dataset_path, signal_path, ...)` | OOS validation across rolling windows |
+| `get_recommendation(output_dir)` | LLM verdict on backtest + walk-forward results |
+| `run_strategy_loop(dataset_path, ...)` | **Autonomous 8-iteration refinement loop** |
+| `get_loop_result()` | Poll loop status and retrieve final verdict |
+| `get_overfitting_gap()` | Quick check: IS Sharpe vs OOS Sharpe |
+
+### execution-agent
+| Tool | Description |
+|---|---|
+| `place_order(symbol, side, quantity, reference_price, ...)` | Submit bracket order (gated on loop_result.json) |
+| `get_portfolio_snapshot()` | Cash, equity, all positions, daily P&L |
+| `get_position_status(symbol)` | Status of a specific position |
+| `close_position(symbol)` | Close an open position |
+
+### monitor-agent
+| Tool | Description |
+|---|---|
+| `start_monitor(symbol, signal_column, ...)` | Open position monitor, derive data spec via LLM |
+| `stop_monitor(symbol)` | Stop monitoring a position |
+| `get_position_health(symbol)` | Current signal value, P&L, stop/target status |
+| `get_all_monitors()` | Status of all active monitors |
+
+---
+
+## Key Design Decisions
+
+**Hard execution gate** — The execution agent reads `strategy/outputs/loop_result.json` before every order. If `order_ready: false`, the order is rejected in Python regardless of any LLM instruction. This prevents the critical failure mode of placing orders against a NO verdict.
+
+**Bar-based walk-forward** — The original walk-forward used calendar-day windows (`timedelta(days=180)`), which crashes on intraday datasets spanning only a few days. `use_bar_windows=True` uses row-index slicing instead, enabling 7 genuine OOS windows from 4 days of 1-minute WFC data.
+
+**Signal-agnostic monitoring** — Rather than hardcoding logic for each signal type, the monitor stores the signal formula string and re-executes it via `exec()` on every poll. The NCSA LLM is called once at position open to determine what data (bar size, lookback) the formula needs.
+
+**Intraday threshold scaling** — Signal entry/exit thresholds are calibrated per resolution. Daily momentum thresholds (0.5%+) are replaced with intraday-scaled values (~0.03–0.2%) when the dataset's median bar interval is under one calendar day.
+
+---
+
+## Results on WFC (Demo Run — May 4–7 2026)
+
+| Metric | Value |
+|---|---|
+| Data | 37,982 IEX trades → 1,568 × 1-min OHLCV bars |
+| Price range | $78.69 – $81.47 |
+| Iterations run | 8 |
+| Best signal found | `volatility_normalized_momentum` |
+| In-sample Sharpe | 1.61 |
+| OOS Sharpe | –14.06 |
+| Overfit gap | 16.1 |
+| OOS windows positive | 2 / 7 |
+| **Final verdict** | **NO_HIGH_RISK — order blocked** |
+| Demo trade (Alpaca) | 10 shares WFC @ $75.60, SL $74.09, TP $79.38 |
+
+The system correctly identified that 4 days of intraday data is insufficient to generalize a signal. With several weeks of 1-minute bars (~20,000+ bars), the walk-forward would have enough windows to validate a strategy and potentially approve a trade.
+
+---
 
 ## Per-Stage Documentation
 
-Each stage's original README is preserved:
-
-- [ingestion/README.md](ingestion/README.md) — IEX pcap download + Vagrant VM setup
-- [research/README.md](research/README.md) — 3-agent LLM ideation pipeline (see [CLAUDE.md](research/CLAUDE.md) for internals)
-- [strategy/README.md](strategy/README.md) — threshold-momentum template, parameter grid, LLM advisor
-- [execution/README.md](execution/README.md) — IBKR client, risk manager, CLI
+- [ingestion/README.md](ingestion/README.md) — IEX pcap download, Vagrant VM setup, ticker selection
+- [research/README.md](research/README.md) — A1/A2/A3 agent pipeline, DCE/DRE tools
+- [research/CLAUDE.md](research/CLAUDE.md) — Internal architecture and LLM prompt design
+- [strategy/README.md](strategy/README.md) — Threshold-momentum template, walk-forward, LLM advisor
+- [execution/README.md](execution/README.md) — IBKR client, risk manager, Alpaca integration, CLI
 
 ## Testing
 
 ```bash
-pytest execution/tests/                # IBKR risk manager
-pytest strategy/                       # if added
+pytest execution/tests/     # risk manager, order service, portfolio, position sizing
+pytest strategy/tests/      # walk-forward validation
 ```
 
-## Notes
-
-- The four source branches (`ingestion`, `Research`, `strategy-agent`, `ibkr-interface`) are still active for individual development. This unified branch is the integration target — merge into it when a stage's contract is ready.
-- The `data/run_<ts>/` directories accumulate per-run artifacts and are gitignored.
-- IBKR execution defaults to paper-only (port 7497). Live trading requires explicit `--execute-mode live` and is intentionally hard to invoke.
+---
 
 ## License
 
