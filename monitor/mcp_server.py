@@ -326,7 +326,23 @@ def _fetch_ibkr_bars(symbol: str, data_spec: dict, parquet_path: str = ""):
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
-_STATE_FILE = LOG_DIR / "monitor_state.json"
+_STATE_FILE      = LOG_DIR / "monitor_state.json"
+_CYCLE_LOG_FILE  = LOG_DIR / "autonomous_cycle_log.json"
+
+
+def _append_cycle_log(entry: dict) -> None:
+    """Append one cycle result to autonomous_cycle_log.json."""
+    try:
+        log_entries = []
+        if _CYCLE_LOG_FILE.exists():
+            try:
+                log_entries = json.loads(_CYCLE_LOG_FILE.read_text())
+            except Exception:
+                log_entries = []
+        log_entries.append(entry)
+        _CYCLE_LOG_FILE.write_text(json.dumps(log_entries, indent=2, default=str))
+    except Exception as exc:
+        log.warning("Could not write cycle log: %s", exc)
 
 def _load_state() -> dict:
     if _STATE_FILE.exists():
@@ -986,7 +1002,7 @@ def run_autonomous_cycle(symbol: str) -> dict:
     if stop_hit or tp_hit:
         trigger = "stop_loss" if stop_hit else "take_profit"
         log.info("EXIT_NOW: %s  trigger=%s  pnl=%.2f", symbol, trigger, unrealized)
-        return {
+        result = {
             "action":  "EXIT_NOW",
             "reason":  f"{trigger.replace('_', ' ')} hit for {symbol}. Unrealized P&L: ${unrealized:.2f}.",
             "health":  health,
@@ -998,10 +1014,10 @@ def run_autonomous_cycle(symbol: str) -> dict:
         }
 
     # ── Priority 2: Regime change / max hold ────────────────────────────────
-    if max_hold or (sig_rev and data_stale):
+    elif max_hold or (sig_rev and data_stale):
         trigger = "max_hold_period" if max_hold else "signal_reversed_and_data_stale"
         log.info("RE_RESEARCH: %s  trigger=%s", symbol, trigger)
-        return {
+        result = {
             "action":  "RE_RESEARCH",
             "reason":  (
                 f"{'Max hold period reached' if max_hold else 'Signal reversed with stale data'} "
@@ -1021,9 +1037,9 @@ def run_autonomous_cycle(symbol: str) -> dict:
         }
 
     # ── Priority 3: Data too stale to compute signal ─────────────────────────
-    if data_stale and signal_val is None:
+    elif data_stale and signal_val is None:
         log.info("INGEST_MORE: %s  data_stale=True, signal_val=None", symbol)
-        return {
+        result = {
             "action":  "INGEST_MORE",
             "reason":  f"Cannot compute signal for {symbol} — live data unavailable and parquet is stale.",
             "health":  health,
@@ -1031,37 +1047,53 @@ def run_autonomous_cycle(symbol: str) -> dict:
                 "ingest_data('WFC')  # ingestion-agent → refresh parquet",
                 "start_monitor(symbol, signal_column, ...)  # monitor-agent → restart with fresh data",
             ],
-            "continue_loop": True,  # keep loop running; re-ingest and retry
-        }
-
-    # ── Priority 4: Warn — approaching stop or signal weakening ─────────────
-    warn_reasons = []
-    if pct_to_stop is not None and 0 < pct_to_stop < 0.30:
-        warn_reasons.append(f"approaching stop-loss ({pct_to_stop*100:.1f}% away)")
-    if sig_rev:
-        warn_reasons.append("signal has reversed direction")
-    if data_stale:
-        warn_reasons.append("live data is stale (using cached bars)")
-
-    if warn_reasons:
-        log.info("WARN: %s  reasons=%s", symbol, warn_reasons)
-        return {
-            "action":  "WARN",
-            "reason":  f"{symbol} warrants attention: {'; '.join(warn_reasons)}. P&L: ${unrealized:.2f}.",
-            "health":  health,
-            "next_steps": [],  # no immediate action — just alert and keep watching
             "continue_loop": True,
         }
 
-    # ── Priority 5: All clear ────────────────────────────────────────────────
-    log.info("HOLD: %s  pnl=%.2f  signal=%s", symbol, unrealized, signal_val)
-    return {
-        "action":  "HOLD",
-        "reason":  f"{symbol} is healthy. P&L: ${unrealized:.2f}. Signal: {signal_val}.",
-        "health":  health,
-        "next_steps": [],
-        "continue_loop": True,
-    }
+    else:
+        # ── Priority 4: Warn ─────────────────────────────────────────────────
+        warn_reasons = []
+        if pct_to_stop is not None and 0 < pct_to_stop < 0.30:
+            warn_reasons.append(f"approaching stop-loss ({pct_to_stop*100:.1f}% away)")
+        if sig_rev:
+            warn_reasons.append("signal has reversed direction")
+        if data_stale:
+            warn_reasons.append("live data is stale (using cached bars)")
+
+        if warn_reasons:
+            log.info("WARN: %s  reasons=%s", symbol, warn_reasons)
+            result = {
+                "action":  "WARN",
+                "reason":  f"{symbol} warrants attention: {'; '.join(warn_reasons)}. P&L: ${unrealized:.2f}.",
+                "health":  health,
+                "next_steps": [],
+                "continue_loop": True,
+            }
+        else:
+            # ── Priority 5: All clear ─────────────────────────────────────────
+            log.info("HOLD: %s  pnl=%.2f  signal=%s", symbol, unrealized, signal_val)
+            result = {
+                "action":  "HOLD",
+                "reason":  f"{symbol} is healthy. P&L: ${unrealized:.2f}. Signal: {signal_val}.",
+                "health":  health,
+                "next_steps": [],
+                "continue_loop": True,
+            }
+
+    # ── Log every cycle to autonomous_cycle_log.json ─────────────────────────
+    _append_cycle_log({
+        "timestamp":     datetime.now(timezone.utc).isoformat(),
+        "symbol":        symbol,
+        "action":        result["action"],
+        "reason":        result["reason"],
+        "price":         health.get("current_price"),
+        "unrealized_pnl": health.get("unrealized_pnl"),
+        "signal_value":  health.get("current_signal_value"),
+        "data_stale":    health.get("flags", {}).get("data_stale"),
+        "continue_loop": result["continue_loop"],
+    })
+
+    return result
 
 
 # ---------------------------------------------------------------------------
