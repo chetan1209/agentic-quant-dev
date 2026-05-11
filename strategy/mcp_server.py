@@ -1407,7 +1407,8 @@ def _strategy_loop_core(
         "status":                    "viable_strategy_found" if viable else "no_viable_strategy",
         "total_iterations":          len(history),
         "final_verdict":             final_verdict,
-        "final_signal_column":       final.get("signal_column"),
+        "final_signal_column":       sp.signal_column,
+        "final_signal_formula":      sp.signal_formula,   # ← persisted for monitor
         "best_oos_sharpe":           round(best_oos, 4),
         "recommended_position_size_pct": final.get("recommended_position_size_pct", 0.0),
         "best_params":               final.get("best_params"),

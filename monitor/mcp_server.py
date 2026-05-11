@@ -598,20 +598,38 @@ def start_monitor(
     # Reads signal_formula from signal_package.json, asks NCSA what
     # IBKR historical data is needed to recompute it, stores the result.
     # ------------------------------------------------------------------
+    # Resolve signal formula — check all sources in priority order:
+    #  1. loop_result.json  (most up-to-date: carries final_signal_formula)
+    #  2. signal_package.json from research / strategy outputs
+    # ------------------------------------------------------------------
     formula = None
-    _SIGNAL_PKG_PATHS = [
-        PROJECT_ROOT / "research" / "outputs" / "signal_package.json",
-        PROJECT_ROOT / "strategy" / "outputs" / "signal_package.json",
-    ]
-    for pkg_path in _SIGNAL_PKG_PATHS:
-        if pkg_path.exists():
-            try:
-                pkg = json.loads(pkg_path.read_text())
-                if pkg.get("signal_column") == signal_column and pkg.get("signal_formula"):
-                    formula = pkg["signal_formula"]
-                    break
-            except Exception:
-                pass
+
+    _LOOP_RESULT_PATH = PROJECT_ROOT / "strategy" / "outputs" / "loop_result.json"
+    if _LOOP_RESULT_PATH.exists():
+        try:
+            lr = json.loads(_LOOP_RESULT_PATH.read_text())
+            if (lr.get("final_signal_column") == signal_column
+                    and lr.get("final_signal_formula")):
+                formula = lr["final_signal_formula"]
+                log.info("Formula resolved from loop_result.json for '%s'", signal_column)
+        except Exception:
+            pass
+
+    if not formula:
+        _SIGNAL_PKG_PATHS = [
+            PROJECT_ROOT / "research" / "outputs" / "signal_package.json",
+            PROJECT_ROOT / "strategy" / "outputs" / "signal_package.json",
+        ]
+        for pkg_path in _SIGNAL_PKG_PATHS:
+            if pkg_path.exists():
+                try:
+                    pkg = json.loads(pkg_path.read_text())
+                    if pkg.get("signal_column") == signal_column and pkg.get("signal_formula"):
+                        formula = pkg["signal_formula"]
+                        log.info("Formula resolved from signal_package.json for '%s'", signal_column)
+                        break
+                except Exception:
+                    pass
 
     log.info("Deriving IBKR data spec for signal=%s …", signal_column)
     data_spec = _derive_data_spec(formula or "", signal_column)
