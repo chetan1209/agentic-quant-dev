@@ -270,13 +270,30 @@ def _fetch_ibkr_bars(symbol: str, data_spec: dict, parquet_path: str = ""):
         try:
             import pandas as pd
             from alpaca.data.requests import StockBarsRequest
-            from alpaca.data.timeframe import TimeFrame
+            from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
             from datetime import timedelta
 
-            bar_size   = data_spec.get("bar_size", "1 day")
-            lookback   = data_spec.get("lookback_bars", 60)
-            timeframe  = TimeFrame.Day if "day" in bar_size else TimeFrame.Hour
-            start_date = (datetime.now(timezone.utc) - timedelta(days=lookback + 10)).date().isoformat()
+            bar_size  = data_spec.get("bar_size", "1 day").lower()
+            lookback  = data_spec.get("lookback_bars", 60)
+
+            # Map bar_size string → Alpaca TimeFrame + calendar-day window needed
+            if "min" in bar_size:
+                # e.g. "1 min", "5 mins" — extract the N
+                import re
+                n_min = int(re.search(r"\d+", bar_size).group()) if re.search(r"\d+", bar_size) else 1
+                timeframe    = TimeFrame(n_min, TimeFrameUnit.Minute)
+                # 1-min bars: ~390/day, add 50% buffer + weekends
+                cal_days     = max(10, int(lookback / 390 * 1.5 * 7 / 5) + 5)
+            elif "hour" in bar_size:
+                n_hr = int(re.search(r"\d+", bar_size).group()) if re.search(r"\d+", bar_size) else 1
+                timeframe    = TimeFrame(n_hr, TimeFrameUnit.Hour)
+                cal_days     = max(10, int(lookback / 6.5 * 1.5 * 7 / 5) + 5)
+            else:
+                # daily
+                timeframe    = TimeFrame.Day
+                cal_days     = max(10, int(lookback * 7 / 5) + 10)
+
+            start_date = (datetime.now(timezone.utc) - timedelta(days=cal_days)).date().isoformat()
 
             req  = StockBarsRequest(symbol_or_symbols=symbol, timeframe=timeframe, start=start_date)
             bars = _alpaca_data.get_stock_bars(req)
@@ -285,7 +302,11 @@ def _fetch_ibkr_bars(symbol: str, data_spec: dict, parquet_path: str = ""):
                 df = df[df["symbol"] == symbol].copy()
             df = df.rename(columns={"close": "close", "open": "open",
                                      "high": "high", "low": "low", "volume": "volume"})
-            log.info("Alpaca returned %d bars for %s", len(df), symbol)
+            # Rename Alpaca timestamp column → "date" so signal formulas work
+            if "timestamp" in df.columns:
+                df = df.rename(columns={"timestamp": "date"})
+            log.info("Alpaca returned %d %s bars for %s (cal_days=%d)",
+                     len(df), bar_size, symbol, cal_days)
             return df
         except Exception as exc:
             log.warning("Alpaca bar fetch failed for %s: %s", symbol, exc)
@@ -356,18 +377,39 @@ def _get_live_price(symbol: str) -> float | None:
         except Exception as exc:
             log.warning("IBKR price failed for %s: %s", symbol, exc)
 
-    # Alpaca path
+    # Alpaca path — try latest quote first, fall back to latest 1-min bar close
     if _ALPACA_AVAILABLE and _alpaca_data is not None:
+        # 1. Latest quote (works during market hours)
         try:
             from alpaca.data.requests import StockLatestQuoteRequest
             req   = StockLatestQuoteRequest(symbol_or_symbols=symbol)
             quote = _alpaca_data.get_stock_latest_quote(req)
-            price = float(quote[symbol].ask_price or quote[symbol].bid_price)
+            price = float(quote[symbol].ask_price or quote[symbol].bid_price or 0)
             if price > 0:
-                log.info("Alpaca live price %s = %.4f", symbol, price)
+                log.info("Alpaca live quote %s = %.4f", symbol, price)
                 return price
         except Exception as exc:
-            log.warning("Alpaca price failed for %s: %s", symbol, exc)
+            log.warning("Alpaca quote failed for %s: %s", symbol, exc)
+
+        # 2. Latest 1-min bar close (works after hours / when quote unavailable)
+        try:
+            from alpaca.data.requests import StockBarsRequest
+            from alpaca.data.timeframe import TimeFrame
+            from datetime import timedelta
+            start = (datetime.now(timezone.utc) - timedelta(days=3)).date().isoformat()
+            req   = StockBarsRequest(symbol_or_symbols=symbol,
+                                     timeframe=TimeFrame.Minute, start=start)
+            bars  = _alpaca_data.get_stock_bars(req)
+            df    = bars.df.reset_index()
+            if "symbol" in df.columns:
+                df = df[df["symbol"] == symbol]
+            if not df.empty:
+                price = float(df["close"].iloc[-1])
+                log.info("Alpaca bar close %s = %.4f", symbol, price)
+                return price
+        except Exception as exc:
+            log.warning("Alpaca bar price failed for %s: %s", symbol, exc)
+
     return None
 
 
