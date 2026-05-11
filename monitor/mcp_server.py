@@ -8,6 +8,8 @@ Tools:
     get_position_health  — poll IBKR for current price, compute health snapshot
     stop_monitor         — deregister a position (after close)
     get_all_monitors     — return health of all active monitored positions
+    run_autonomous_cycle — single iteration of the full autonomous loop: health →
+                           EXIT_NOW / RE_RESEARCH / INGEST_MORE / WARN / HOLD
 
 How it works
 ------------
@@ -853,6 +855,152 @@ def get_all_monitors() -> dict:
             "any_max_hold_hit": any_max_hold,
             "action_required": any_stop_hit or any_reversed or any_max_hold,
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: run_autonomous_cycle
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def run_autonomous_cycle(symbol: str) -> dict:
+    """
+    Single iteration of the autonomous trading loop for a position.
+
+    Fetches current health for `symbol`, evaluates all exit/routing conditions,
+    and returns a structured action decision that the orchestrator should act on.
+
+    Routing logic (in priority order):
+      1. EXIT_NOW   — stop_loss_hit OR take_profit_hit OR signal strongly reversed
+                       → orchestrator must call close_position, then stop_monitor
+      2. RE_RESEARCH — max_hold_hit OR regime changed (signal reversed + data_stale)
+                       → orchestrator must close, then re-run generate_signal +
+                         run_strategy_loop + place_order if YES
+      3. INGEST_MORE — data_stale and no signal value can be computed
+                       → orchestrator must call ingest_data to refresh, then restart loop
+      4. WARN        — approaching stop (within 30 % of stop distance) or signal weakening
+                       → log and continue, no action required
+      5. HOLD        — all clear, continue monitoring
+      6. NO_POSITION — symbol not in monitor state (already closed or never started)
+
+    Args:
+        symbol: Ticker to evaluate (e.g. "WFC").
+
+    Returns:
+        dict with keys:
+          action          : one of EXIT_NOW / RE_RESEARCH / INGEST_MORE / WARN / HOLD / NO_POSITION
+          reason          : human-readable explanation
+          health          : full get_position_health snapshot (may be None if NO_POSITION)
+          next_steps      : list of MCP tool calls the orchestrator should make
+          continue_loop   : bool — False when the loop should stop (position closed)
+    """
+    log.info("TOOL: run_autonomous_cycle  symbol=%s", symbol)
+
+    symbol = symbol.upper()
+    state  = _load_state()
+
+    # ── Not being monitored ──────────────────────────────────────────────────
+    if symbol not in state:
+        return {
+            "action":       "NO_POSITION",
+            "reason":       f"{symbol} is not currently being monitored.",
+            "health":       None,
+            "next_steps":   [],
+            "continue_loop": False,
+        }
+
+    # ── Get health snapshot ──────────────────────────────────────────────────
+    health = get_position_health(symbol)
+
+    stop_hit    = health.get("stop_loss_hit",   False)
+    tp_hit      = health.get("take_profit_hit", False)
+    sig_rev     = health.get("signal_reversed", False)
+    max_hold    = health.get("max_hold_hit",    False)
+    data_stale  = health.get("data_stale",      False)
+    unrealized  = health.get("unrealized_pnl",  0.0) or 0.0
+    signal_val  = health.get("current_signal_value")
+    pct_to_stop = health.get("pct_to_stop_loss")   # positive = above stop, negative = stop hit
+    pct_to_tp   = health.get("pct_to_take_profit") # positive = below target
+
+    # ── Priority 1: Hard exit triggers ──────────────────────────────────────
+    if stop_hit or tp_hit:
+        trigger = "stop_loss" if stop_hit else "take_profit"
+        log.info("EXIT_NOW: %s  trigger=%s  pnl=%.2f", symbol, trigger, unrealized)
+        return {
+            "action":  "EXIT_NOW",
+            "reason":  f"{trigger.replace('_', ' ')} hit for {symbol}. Unrealized P&L: ${unrealized:.2f}.",
+            "health":  health,
+            "next_steps": [
+                f"close_position('{symbol}')  # execution-agent",
+                f"stop_monitor('{symbol}', reason='{trigger}_hit')  # monitor-agent",
+            ],
+            "continue_loop": False,
+        }
+
+    # ── Priority 2: Regime change / max hold ────────────────────────────────
+    if max_hold or (sig_rev and data_stale):
+        trigger = "max_hold_period" if max_hold else "signal_reversed_and_data_stale"
+        log.info("RE_RESEARCH: %s  trigger=%s", symbol, trigger)
+        return {
+            "action":  "RE_RESEARCH",
+            "reason":  (
+                f"{'Max hold period reached' if max_hold else 'Signal reversed with stale data'} "
+                f"for {symbol}. Current P&L: ${unrealized:.2f}. "
+                "Close position and re-run the full research→strategy pipeline."
+            ),
+            "health":  health,
+            "next_steps": [
+                f"close_position('{symbol}')  # execution-agent",
+                f"stop_monitor('{symbol}', reason='{trigger}')  # monitor-agent",
+                "get_latest_parquet('WFC')  # ingestion-agent → get parquet path",
+                "generate_signal(parquet_path, 'WFC', '1min')  # research-agent",
+                "run_strategy_loop(dataset_path, signal_path)  # strategy-agent",
+                "get_loop_result()  # strategy-agent → if YES: place_order()",
+            ],
+            "continue_loop": False,
+        }
+
+    # ── Priority 3: Data too stale to compute signal ─────────────────────────
+    if data_stale and signal_val is None:
+        log.info("INGEST_MORE: %s  data_stale=True, signal_val=None", symbol)
+        return {
+            "action":  "INGEST_MORE",
+            "reason":  f"Cannot compute signal for {symbol} — live data unavailable and parquet is stale.",
+            "health":  health,
+            "next_steps": [
+                "ingest_data('WFC')  # ingestion-agent → refresh parquet",
+                "start_monitor(symbol, signal_column, ...)  # monitor-agent → restart with fresh data",
+            ],
+            "continue_loop": True,  # keep loop running; re-ingest and retry
+        }
+
+    # ── Priority 4: Warn — approaching stop or signal weakening ─────────────
+    warn_reasons = []
+    if pct_to_stop is not None and 0 < pct_to_stop < 0.30:
+        warn_reasons.append(f"approaching stop-loss ({pct_to_stop*100:.1f}% away)")
+    if sig_rev:
+        warn_reasons.append("signal has reversed direction")
+    if data_stale:
+        warn_reasons.append("live data is stale (using cached bars)")
+
+    if warn_reasons:
+        log.info("WARN: %s  reasons=%s", symbol, warn_reasons)
+        return {
+            "action":  "WARN",
+            "reason":  f"{symbol} warrants attention: {'; '.join(warn_reasons)}. P&L: ${unrealized:.2f}.",
+            "health":  health,
+            "next_steps": [],  # no immediate action — just alert and keep watching
+            "continue_loop": True,
+        }
+
+    # ── Priority 5: All clear ────────────────────────────────────────────────
+    log.info("HOLD: %s  pnl=%.2f  signal=%s", symbol, unrealized, signal_val)
+    return {
+        "action":  "HOLD",
+        "reason":  f"{symbol} is healthy. P&L: ${unrealized:.2f}. Signal: {signal_val}.",
+        "health":  health,
+        "next_steps": [],
+        "continue_loop": True,
     }
 
 
