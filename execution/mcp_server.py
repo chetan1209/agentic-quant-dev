@@ -418,14 +418,36 @@ def close_position(symbol: str, reason: str = "") -> dict:
     log.info("TOOL: close_position  %s  reason=%s", symbol, reason or "(none)")
     log.info("=" * 60)
 
-    positions = _load_json(_POS_STATE, {})
-    if symbol not in positions or positions[symbol]["quantity"] == 0:
-        return {"status": "error", "message": f"No open position in {symbol}"}
+    # ── Prefer Alpaca's live position over local state ───────────────────────
+    # Local positions.json can drift when Alpaca auto-closes bracket stops
+    # (the stop fires at broker level with no close_position call, so the
+    # local qty never gets decremented). Always trust Alpaca when connected.
+    alpaca_qty  = None
+    alpaca_side = None
+    if _ALPACA_AVAILABLE and _alpaca_trading is not None:
+        try:
+            ap = _alpaca_trading.get_open_position(symbol)
+            alpaca_qty  = abs(int(float(ap.qty)))
+            alpaca_side = "SELL" if float(ap.qty) > 0 else "BUY"
+            log.info("Alpaca live position: %s qty=%d side=%s", symbol, alpaca_qty, alpaca_side)
+        except Exception as exc:
+            # Position not found on Alpaca → already closed
+            log.info("No open Alpaca position for %s (%s) — nothing to close", symbol, exc)
+            return {"status": "error", "message": f"No open position in {symbol} on Alpaca"}
 
-    pos      = positions[symbol]
-    qty      = abs(pos["quantity"])
-    side     = "SELL" if pos["quantity"] > 0 else "BUY"
-    avg_cost = pos["avg_cost"]
+    positions = _load_json(_POS_STATE, {})
+
+    if alpaca_qty is not None:
+        qty      = alpaca_qty
+        side     = alpaca_side
+        avg_cost = positions.get(symbol, {}).get("avg_cost") or 0
+    elif symbol not in positions or positions[symbol]["quantity"] == 0:
+        return {"status": "error", "message": f"No open position in {symbol}"}
+    else:
+        pos      = positions[symbol]
+        qty      = abs(pos["quantity"])
+        side     = "SELL" if pos["quantity"] > 0 else "BUY"
+        avg_cost = pos["avg_cost"]
 
     result = place_order(
         symbol          = symbol,
