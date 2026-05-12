@@ -1053,8 +1053,8 @@ def run_autonomous_cycle(symbol: str) -> dict:
     else:
         # ── Priority 4: Warn ─────────────────────────────────────────────────
         warn_reasons = []
-        if pct_to_stop is not None and 0 < pct_to_stop < 0.30:
-            warn_reasons.append(f"approaching stop-loss ({pct_to_stop*100:.1f}% away)")
+        if pct_to_stop is not None and 0 < pct_to_stop < 5.0:
+            warn_reasons.append(f"approaching stop-loss ({pct_to_stop:.2f}% away)")
         if sig_rev:
             warn_reasons.append("signal has reversed direction")
         if data_stale:
