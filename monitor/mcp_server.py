@@ -995,20 +995,62 @@ def run_autonomous_cycle(symbol: str) -> dict:
     data_stale  = health.get("data_stale",      False)
     unrealized  = health.get("unrealized_pnl",  0.0) or 0.0
     signal_val  = health.get("current_signal_value")
-    pct_to_stop = health.get("pct_to_stop_loss")   # positive = above stop, negative = stop hit
-    pct_to_tp   = health.get("pct_to_take_profit") # positive = below target
+    signal_col  = health.get("signal_column", "")
+    entry_sig   = health.get("entry_signal_value") or 0.0
+    pct_to_stop = health.get("pct_to_stop_loss")
+    pct_to_tp   = health.get("pct_to_take_profit")
+
+    # ── Read exit_threshold from loop_result.json (strategy's own rule) ──────
+    _exit_threshold = None
+    try:
+        _lr_path = PROJECT_ROOT / "strategy" / "outputs" / "loop_result.json"
+        if _lr_path.exists():
+            _lr = json.loads(_lr_path.read_text())
+            _exit_threshold = (_lr.get("best_params") or {}).get("exit_threshold")
+    except Exception:
+        pass
+
+    # ── Signal-driven exit check ─────────────────────────────────────────────
+    # Fires BEFORE hard stop so the system can exit on signal alone
+    signal_exit        = False
+    signal_exit_reason = ""
+
+    if not data_stale:
+        # 1. Regime-filtered signal → NaN means market is in ADVERSE regime
+        if "regime_filtered" in signal_col and signal_val is None:
+            signal_exit        = True
+            signal_exit_reason = (f"Regime filter masked signal — market in ADVERSE regime. "
+                                  f"P&L: ${unrealized:.2f}.")
+
+        # 2. Signal crossed below strategy's own exit_threshold
+        elif signal_val is not None and _exit_threshold is not None:
+            if signal_val < _exit_threshold:
+                signal_exit        = True
+                signal_exit_reason = (f"Signal {signal_val:.4f} crossed below exit threshold "
+                                      f"{_exit_threshold:.4f}. P&L: ${unrealized:.2f}.")
+
+        # 3. Signal strongly negative regardless of threshold (fallback: < -0.08)
+        elif signal_val is not None and signal_val < -0.08:
+            signal_exit        = True
+            signal_exit_reason = (f"Signal strongly negative ({signal_val:.4f} < -0.08). "
+                                  f"P&L: ${unrealized:.2f}.")
 
     # ── Priority 1: Hard exit triggers ──────────────────────────────────────
-    if stop_hit or tp_hit:
+    if stop_hit or tp_hit or signal_exit:
+        trigger = ("stop_loss"   if stop_hit   else
+                   "take_profit" if tp_hit     else
+                   "signal_exit")
         trigger = "stop_loss" if stop_hit else "take_profit"
+        reason = (signal_exit_reason if signal_exit
+                  else f"{trigger.replace('_', ' ')} hit for {symbol}. P&L: ${unrealized:.2f}.")
         log.info("EXIT_NOW: %s  trigger=%s  pnl=%.2f", symbol, trigger, unrealized)
         result = {
             "action":  "EXIT_NOW",
-            "reason":  f"{trigger.replace('_', ' ')} hit for {symbol}. Unrealized P&L: ${unrealized:.2f}.",
+            "reason":  reason,
             "health":  health,
             "next_steps": [
                 f"close_position('{symbol}')  # execution-agent",
-                f"stop_monitor('{symbol}', reason='{trigger}_hit')  # monitor-agent",
+                f"stop_monitor('{symbol}', reason='{trigger}')  # monitor-agent",
             ],
             "continue_loop": False,
         }
