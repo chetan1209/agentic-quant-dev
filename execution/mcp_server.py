@@ -435,6 +435,28 @@ def close_position(symbol: str, reason: str = "") -> dict:
             log.info("No open Alpaca position for %s (%s) — nothing to close", symbol, exc)
             return {"status": "error", "message": f"No open position in {symbol} on Alpaca"}
 
+        # Cancel any open orders that hold shares (bracket legs, GTC stops, etc.)
+        # Without this, Alpaca rejects the market sell with "held_for_orders".
+        try:
+            from alpaca.trading.requests import GetOrdersRequest
+            from alpaca.trading.enums import QueryOrderStatus
+            open_orders = _alpaca_trading.get_orders(
+                filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
+            )
+            canceled_ids = []
+            for o in open_orders:
+                try:
+                    _alpaca_trading.cancel_order_by_id(str(o.id))
+                    canceled_ids.append(str(o.id))
+                    log.info("Canceled open order %s for %s", o.id, symbol)
+                except Exception as ce:
+                    log.warning("Could not cancel order %s: %s", o.id, ce)
+            if canceled_ids:
+                import time
+                time.sleep(1)   # give Alpaca a moment to release the hold
+        except Exception as exc:
+            log.warning("Could not list/cancel open orders for %s: %s", symbol, exc)
+
     positions = _load_json(_POS_STATE, {})
 
     if alpaca_qty is not None:

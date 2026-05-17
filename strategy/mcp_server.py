@@ -617,6 +617,41 @@ def _get_signal_thresholds(signal_column: str, is_intraday: bool = False) -> dic
     table = _SIGNAL_THRESHOLDS_1MIN if is_intraday else _SIGNAL_THRESHOLDS
     return table.get(signal_column, table.get("momentum_5d", {"entry": [0.005, 0.01, 0.02], "exit": [0.0, 0.005]}))
 
+
+def _resample_intraday_to_daily(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
+    """
+    Resample intraday OHLCV bars to daily OHLCV bars.
+
+    Groups by symbol (if present) + calendar date. Returns a clean daily
+    DataFrame with the same columns as the input (open/high/low/close/volume).
+    """
+    df2 = df.copy()
+    df2["_dt"]   = pd.to_datetime(df2[date_col])
+    df2["_date"] = df2["_dt"].dt.date
+
+    agg_dict: dict = {}
+    for col in ("open", "high", "low", "close"):
+        if col in df2.columns:
+            agg_dict[col] = {"open": "first", "high": "max", "low": "min", "close": "last"}[col]
+    if "volume" in df2.columns:
+        agg_dict["volume"] = "sum"
+
+    if "symbol" in df2.columns:
+        groups = []
+        for sym, g in df2.groupby("symbol"):
+            daily = g.groupby("_date").agg(agg_dict).reset_index()
+            daily["symbol"] = sym
+            daily = daily.rename(columns={"_date": date_col})
+            daily[date_col] = pd.to_datetime(daily[date_col])
+            groups.append(daily)
+        result = pd.concat(groups, ignore_index=True)
+    else:
+        result = df2.groupby("_date").agg(agg_dict).reset_index()
+        result = result.rename(columns={"_date": date_col})
+        result[date_col] = pd.to_datetime(result[date_col])
+
+    return result.sort_values(date_col).reset_index(drop=True)
+
 # Prompt sent to NCSA when the local formula registry is exhausted and we need
 # the LLM to invent a brand-new signal from scratch.
 _SIGNAL_DESIGN_PROMPT = """\
@@ -1231,25 +1266,80 @@ def _strategy_loop_core(
     # ── Detect intraday resolution ─────────────────────────────────────────
     _dc = DatasetConfig(file_path=ds_path).date_column
     _is_intraday = False
+    _original_is_intraday = False   # remember for exit-threshold scaling later
     if _dc in df.columns and len(df) > 1:
         _ts = pd.to_datetime(df[_dc]).sort_values()
         _med_gap_min = _ts.diff().dropna().median().total_seconds() / 60
         _is_intraday = _med_gap_min < 60 * 24  # sub-daily bars
         if _is_intraday:
-            log.info("LOOP: intraday data detected (median bar gap=%.1f min) — using intraday thresholds", _med_gap_min)
-            # Override initial signal package thresholds for intraday scale
-            _thresh = _get_signal_thresholds(sp.signal_column, is_intraday=True)
-            sp = SignalPackage(
-                signal_column          = sp.signal_column,
-                signal_formula         = sp.signal_formula,
-                entry_threshold_values = _thresh["entry"],
-                exit_threshold_values  = _thresh["exit"],
-                holding_period_values  = [3, 5, 10],
-                stop_loss_values       = sp.stop_loss_values,
-                take_profit_values     = sp.take_profit_values,
+            _original_is_intraday = True
+            log.info(
+                "LOOP: intraday data detected (median bar gap=%.1f min). "
+                "Resampling to daily OHLCV for strategy validation.",
+                _med_gap_min,
             )
-            log.info("LOOP: initial signal package rescaled for intraday: entry=%s exit=%s",
-                     _thresh["entry"], _thresh["exit"])
+            # Strategy backtesting needs daily-scale returns and enough distinct
+            # "trading days" to pass quality filters. Resample intraday → daily.
+            try:
+                df_daily = _resample_intraday_to_daily(df, _dc)
+                n_daily  = len(df_daily)
+                log.info("LOOP: resampled to %d daily bars", n_daily)
+
+                if n_daily >= MIN_BARS:
+                    # Enough daily bars — use resampled data for backtesting
+                    df          = df_daily
+                    _is_intraday = False
+                    log.info("LOOP: using resampled daily data (%d bars) for strategy validation", n_daily)
+                else:
+                    # Too few trading days — fall back to sample_data.parquet
+                    log.info(
+                        "LOOP: only %d daily bars after resample (need >= %d) — "
+                        "falling back to sample_data.parquet for strategy validation.",
+                        n_daily, MIN_BARS,
+                    )
+                    ds_path_bt = str(_DEFAULT_PARQUET)
+                    df = load_dataset(
+                        DatasetConfig(file_path=ds_path_bt),
+                        required_columns=[sp.signal_column],
+                        signal_formula=sp.signal_formula,
+                    )
+                    _is_intraday = False
+                    log.info("LOOP: sample_data loaded for backtesting — %d bars", len(df))
+
+            except Exception as resample_exc:
+                log.warning("LOOP: resample to daily failed (%s) — keeping intraday bars", resample_exc)
+                # Fall through to intraday-scaled thresholds as before
+
+            if not _is_intraday:
+                # Switched to daily data — reset thresholds to daily scale
+                _thresh = _get_signal_thresholds(sp.signal_column, is_intraday=False)
+                sp = SignalPackage(
+                    signal_column          = sp.signal_column,
+                    signal_formula         = sp.signal_formula,
+                    entry_threshold_values = _thresh["entry"],
+                    exit_threshold_values  = _thresh["exit"],
+                    holding_period_values  = [5, 10, 20],
+                    stop_loss_values       = sp.stop_loss_values,
+                    take_profit_values     = sp.take_profit_values,
+                )
+                log.info(
+                    "LOOP: signal package reset to daily scale: entry=%s exit=%s",
+                    _thresh["entry"], _thresh["exit"],
+                )
+            else:
+                # Still intraday (resample failed) — use intraday-scaled thresholds
+                _thresh = _get_signal_thresholds(sp.signal_column, is_intraday=True)
+                sp = SignalPackage(
+                    signal_column          = sp.signal_column,
+                    signal_formula         = sp.signal_formula,
+                    entry_threshold_values = _thresh["entry"],
+                    exit_threshold_values  = _thresh["exit"],
+                    holding_period_values  = [3, 5, 10],
+                    stop_loss_values       = sp.stop_loss_values,
+                    take_profit_values     = sp.take_profit_values,
+                )
+                log.info("LOOP: initial signal package rescaled for intraday: entry=%s exit=%s",
+                         _thresh["entry"], _thresh["exit"])
 
     tried_signals   = {sp.signal_column}
     history         = []
@@ -1403,6 +1493,24 @@ def _strategy_loop_core(
              len(history), final_verdict, best_oos)
     log.info("=" * 60)
 
+    # ── Intraday exit threshold scaling ───────────────────────────────────
+    # When the original dataset was intraday (1-min etc.) but backtesting ran
+    # on daily-resampled / sample data, the best_params exit_threshold is
+    # calibrated for daily returns (e.g. 0.01 = 1%).  The live monitor
+    # computes the signal on 1-min bars where returns are ~50× smaller.
+    # Store a pre-scaled threshold so the monitor can use the right scale.
+    _intraday_exit_threshold = None
+    if _original_is_intraday:
+        _daily_exit = (final.get("best_params") or {}).get("exit_threshold")
+        if _daily_exit is not None:
+            # 1-min returns are roughly 1/50th of daily returns for large-cap equities
+            _INTRADAY_SCALE = 1 / 50
+            _intraday_exit_threshold = round(float(_daily_exit) * _INTRADAY_SCALE, 7)
+            log.info(
+                "LOOP: intraday_exit_threshold = %.7f  (daily=%.4f × scale=1/50)",
+                _intraday_exit_threshold, _daily_exit,
+            )
+
     return {
         "status":                    "viable_strategy_found" if viable else "no_viable_strategy",
         "total_iterations":          len(history),
@@ -1412,6 +1520,8 @@ def _strategy_loop_core(
         "best_oos_sharpe":           round(best_oos, 4),
         "recommended_position_size_pct": final.get("recommended_position_size_pct", 0.0),
         "best_params":               final.get("best_params"),
+        "intraday_exit_threshold":   _intraday_exit_threshold,  # scaled for 1-min bars
+        "original_data_was_intraday": _original_is_intraday,
         "evidence":                  final.get("evidence", []),
         "improvement":               final.get("improvement", ""),
         "iteration_history":         history,

@@ -1001,12 +1001,30 @@ def run_autonomous_cycle(symbol: str) -> dict:
     pct_to_tp   = health.get("pct_to_take_profit")
 
     # ── Read exit_threshold from loop_result.json (strategy's own rule) ──────
+    # When the strategy loop backtested on daily data but the monitor's signal
+    # is computed on intraday (1-min) bars, use intraday_exit_threshold instead
+    # (pre-scaled ~1/50 of the daily threshold) so exits aren't immediately
+    # triggered by the scale mismatch.
     _exit_threshold = None
     try:
         _lr_path = PROJECT_ROOT / "strategy" / "outputs" / "loop_result.json"
         if _lr_path.exists():
             _lr = json.loads(_lr_path.read_text())
-            _exit_threshold = (_lr.get("best_params") or {}).get("exit_threshold")
+
+            # Detect if the monitored parquet is intraday (1-min / 5-min etc.)
+            _monitored_parquet = _state.get("parquet_path", "")
+            _parquet_is_intraday = any(
+                tag in _monitored_parquet.lower()
+                for tag in ("1min", "1m_", "_1m.", "5min", "5m_", "_5m.", "intraday")
+            )
+
+            if _parquet_is_intraday and _lr.get("intraday_exit_threshold") is not None:
+                _exit_threshold = _lr["intraday_exit_threshold"]
+                log.info("EXIT THRESHOLD: using intraday scale  %.7f  (parquet=%s)",
+                         _exit_threshold, _monitored_parquet)
+            else:
+                _exit_threshold = (_lr.get("best_params") or {}).get("exit_threshold")
+                log.info("EXIT THRESHOLD: using daily scale  %s", _exit_threshold)
     except Exception:
         pass
 

@@ -97,6 +97,10 @@ def _find_parquets(ticker: str) -> list[Path]:
             f"{ticker}_trades.parquet",
             f"{ticker}_book_updates.parquet",
             f"{ticker}_ohlcv.parquet",
+            f"{ticker}_daily.parquet",
+            f"{ticker}_1min.parquet",
+            f"{ticker}_alpaca_1min.parquet",
+            f"{ticker}_ohlcv_1min.parquet",
         ]:
             path = search_dir / pattern
             if path.exists():
