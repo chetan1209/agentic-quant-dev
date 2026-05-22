@@ -523,8 +523,8 @@ Hi, I'm Chetan Tripathi, a sophomore at the University of Illinois Urbana-Champa
 For this project, I designed and implemented the strategy agent and the MCP server layer — the autonomous backtest + walk-forward + LLM refinement loop that forms the core decision engine of the system, and the five MCP servers that allow Claude to orchestrate the entire pipeline through natural language.
 
 - 📧 **Email:** [chetant2@illinois.edu](mailto:chetant2@illinois.edu)
-- 💼 **LinkedIn:** [linkedin.com/in/chetan-tripathi](https://linkedin.com/in/chetan-tripathi) *(update link)*
-- 🐙 **GitHub:** [github.com/chetantripaathi](https://github.com/chetantripaathi) *(update link)*
+- 💼 **LinkedIn:** https://www.linkedin.com/in/chetan-tripaathi-85092a217/
+- 🐙 **GitHub:** https://github.com/chetan1209
 
 ---
 
