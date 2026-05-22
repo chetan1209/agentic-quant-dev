@@ -242,7 +242,7 @@ pytest strategy/tests/      # walk-forward validation
 
 ### Victor Barich
 
-<img src="/Photos/Victor Barich.jpg" alt="Photo of Victor Barich" width="200" style="border-radius: 10px; margin-bottom: 10px;"/>
+<img src="/Photos/Victor_Barich.jpg" alt="Photo of Victor Barich" width="200" style="border-radius: 10px; margin-bottom: 10px;"/>
 
 Hi! My name is Victor Barich, and I am a Computer Science student at the University of Illinois Urbana-Champaign, completing my bachelor’s degree in May 2027 and planning to continue into a master’s program thereafter. My interests include data engineering, AI/ML, and quantitative finance. I currently maintain a 4.0 GPA with coursework in system programming, cloud computing, distributed systems, and AI/ML. From May 2025 to May 2026, I worked at COUNTRY Financial as a Software Development Intern, where I built production data pipelines using Python and CI/CD automation. I will be joining PayPal as a Backend Engineering Intern in Summer 2026 and am interested in internships in software engineering and quantitative finance for Summer 2027.
 
