@@ -531,15 +531,11 @@ For this project, I designed and implemented the strategy agent and the MCP serv
 ### Victor Barich
 **Data Ingestion & Market Data Pipeline**
 
-*[Victor — please fill in your bio here. Below is a placeholder based on the project README.]*
+Hi! My name is Victor Barich, and I am a Computer Science student at the University of Illinois Urbana-Champaign, completing my bachelor's degree in May 2027 and planning to continue into a master's program thereafter. My interests include data engineering, AI/ML, and quantitative finance. I currently maintain a 4.0 GPA with coursework in system programming, cloud computing, distributed systems, and AI/ML. From May 2025 to May 2026, I worked at COUNTRY Financial as a Software Development Intern, where I built production data pipelines using Python and CI/CD automation. I will be joining PayPal as a Backend Engineering Intern in Summer 2026 and am interested in internships in software engineering and quantitative finance for Summer 2027.
 
-Victor is a Computer Science student at the University of Illinois Urbana-Champaign completing his bachelor's degree in May 2027 and planning to continue into a master's program. His interests span data engineering, AI/ML, and quantitative finance. He maintains a 4.0 GPA with coursework in system programming, cloud computing, distributed systems, and AI/ML. He previously interned at COUNTRY Financial building production data pipelines, and will be joining PayPal as a Backend Engineering Intern in Summer 2026.
+For this project, I designed and implemented the ingestion stage of our end-to-end agentic trading pipeline. This included building an insider sentiment pipeline using the Finnhub API, an LLM-based ticker selection module, and a high-frequency market data processing pipeline for IEX DEEP PCAP data. The system downloads, parses, and converts raw market data into per-ticker parquet datasets containing trade and order book information for downstream quantitative research and strategy development.
 
-For this project, Victor designed and implemented the ingestion stage — the IEX DEEP pcap parsing pipeline, the Finnhub sentiment system, and the LLM-based ticker selection module that feeds real exchange data into the rest of the pipeline.
-
-- 📧 **Email:** [placeholder@illinois.edu](mailto:placeholder@illinois.edu)
-- 💼 **LinkedIn:** [linkedin.com/in/victor-barich](https://linkedin.com/in/victor-barich) *(update link)*
-- 🐙 **GitHub:** [github.com/victorbarich](https://github.com/victorbarich) *(update link)*
+- 💼 **LinkedIn:** https://www.linkedin.com/in/victor-barich/
 
 ---
 
