@@ -269,8 +269,8 @@ Hi, I'm Chetan Tripathi, a sophomore at the University of Illinois Urbana-Champa
 
 For this project, I designed and implemented the strategy agent and the MCP server layer for our end-to-end agentic trading pipeline, where the strategy agent is an autonomous refinement loop that takes a raw Parquet dataset as input and iteratively searches for a statistically viable trading strategy — running in-sample grid search backtests, walk-forward validation across multiple time windows, and LLM-driven signal refinement using the NCSA Qwen model, evaluating signals like price momentum and RSI against quality filters including OOS Sharpe ratio, overfit gap, and parameter stability, and automatically applying fixes like regime filters or LLM-designed signals when a verdict is NO, stopping only when a YES or WEAK_YES is reached and a strategy spec is handed off to the execution agent. To power this, I built the MCP (Model Context Protocol) server layer that exposes each agent's capabilities as structured tools callable by Claude, implementing five MCP servers — ingestion, strategy, research, execution, and monitor — each running as a Python subprocess registered in the Claude Desktop config with API keys and broker credentials injected at startup, allowing Claude to orchestrate the entire pipeline through natural language by calling tools like `run_strategy_loop`, `place_order`, and `get_position_health` while each server independently handles interactions with Alpaca's brokerage API, the NCSA LLM endpoint, and the local filesystem in the background.
 
-**LinkedIn:** https://www.linkedin.com/in/chetan-tripathi *(update link)*
-**GitHub:** https://github.com/chetantripaathi *(update link)*
+**LinkedIn:** https://www.linkedin.com/in/chetan-tripaathi-85092a217/
+**GitHub:** https://github.com/chetan1209
 **Email:** chetant2@illinois.edu
 
 ### Yixuan Wang
