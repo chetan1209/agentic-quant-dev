@@ -542,13 +542,11 @@ For this project, I designed and implemented the ingestion stage of our end-to-e
 ### Advait Gaur
 **Research Agent & LLM Signal Design**
 
-*[Advait — please fill in your bio here. Below is a placeholder.]*
+Advait is a student at the University of Illinois Urbana-Champaign, majoring in Statistics and Computer Science. His interests lie primarily in Quantitative Research, Machine Learning, and Agentic AI. He is currently interning at Futures First as a market analyst intern, and has previously interned at Share India Securities as a software developer intern. For this project, Advait designed and implemented the research agent — the three-agent LLM pipeline (A1 Feature Generator → A2 Deterministic Computation Engine → A3 Researcher) that analyzes raw market data quantitatively and synthesizes concrete trading signal hypotheses using the NCSA Qwen 72B model.
 
-Advait is a student at the University of Illinois Urbana-Champaign with interests in machine learning and quantitative research. For this project, Advait designed and implemented the research agent — the three-agent LLM pipeline (A1 Feature Generator → A2 Deterministic Computation Engine → A3 Researcher) that analyzes raw market data and synthesizes concrete trading signal hypotheses using the NCSA Qwen 72B model.
-
-- 📧 **Email:** [placeholder@illinois.edu](mailto:placeholder@illinois.edu)
-- 💼 **LinkedIn:** *(update link)*
-- 🐙 **GitHub:** *(update link)*
+- 📧 **Email:** [advaitg2@illinois.edu](mailto:advaitg2@illinois.edu)
+- 💼 **LinkedIn:** https://www.linkedin.com/in/advait-gaur-0126a8324
+- 🐙 **GitHub:** https://github.com/advaitgaur007
 
 ---
 
